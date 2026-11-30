@@ -21,6 +21,7 @@ def generate(r: Roster) -> Cells:
 
     for d in r.days():
         for n in r.nurses:
+            # ponytail: 대체 생성기는 수간호사·차지에게 평일 +1 OFF를 주지 않는다 (OFF 부족 경고로 남음). 필요하면 첫 평일을 O로
             if n.affiliated(d) and n.weekday_only and n.status != NurseStatus.ON_LEAVE and d not in cells[n.id]:
                 cells[n.id][d] = Duty.O if d.weekday() >= 5 or d in r.holidays else Duty.D
                 worked[n.id] += cells[n.id][d].is_work

@@ -38,7 +38,7 @@ def validate(r: Roster) -> list[Violation]:
 
         tolerance = rules.parameter("OFF_TARGET", "maxDeviation")
         target = off_target(r, n)
-        if not n.weekday_only and n.status != NurseStatus.ON_LEAVE and abs(offs - target) > tolerance:
+        if n.status != NurseStatus.ON_LEAVE and abs(offs - target) > tolerance:
             v = Violation(SOFT, "OFF_TARGET", n.id, None, None,
                           f"OFF {'과다' if offs > target else '부족'}: {offs}일 / 목표 {target}일 (허용 편차 ±{tolerance}일)")
             # 못 쓴 O는 확정 후 다음 달로 이월되므로 확정을 막지 않는다(항상 SOFT). 과다만 규칙 강도를 따른다
@@ -85,7 +85,9 @@ def off_target(r: Roster, n) -> int:
     if n.status == NurseStatus.ON_LEAVE:
         return len(days)
     if n.weekday_only:
-        return sum(d.weekday() >= 5 or d in r.holidays for d in days)
+        # 주말·공휴일은 모두 O. 여성이면 +1을 평일 하루 O로 쓴다 (11/30)
+        rest = sum(d.weekday() >= 5 or d in r.holidays for d in days)
+        return rest + (n.gender == Gender.FEMALE and r.off_target > 0 and rest < len(days))
     # 월 목표(주말∪공휴일 + 1)의 +1은 여성만 받는다
     base = r.off_target - (n.gender == Gender.MALE and r.off_target > 0)
     target = (base * len(days) + len(r.days()) // 2) // len(r.days())
