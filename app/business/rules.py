@@ -41,7 +41,9 @@ def rows(db: Session, ward_id: uuid.UUID) -> dict[str, WardRule]:
 
 def load(db: Session, ward_id: uuid.UUID) -> Rules:
     rs = rows(db, ward_id)
-    return Rules({code: RuleSetting(r.enabled, r.severity, parameters(code, r.parameters))
+    # 잠긴 규칙은 예전에 꺼 두었거나 완화해 둔 병동에서도 항상 켜진 HARD로 적용한다
+    return Rules({code: RuleSetting(r.enabled or CATALOG[code].locked, HARD if CATALOG[code].locked else r.severity,
+                                    parameters(code, r.parameters))
                   for code, r in rs.items()})
 
 

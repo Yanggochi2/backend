@@ -1,4 +1,4 @@
-"""병동 근무표 작성 유의사항: 야간 3일 후 OFF 2일(월 경계 포함), 퐁당퐁당 금지, 근무별 평균 숙련도, 못 쓴 O 이월"""
+"""병동 근무표 작성 유의사항: 야간 3일 후 다음 날 OFF(월 경계 포함), 퐁당퐁당 금지, 근무별 평균 숙련도, 못 쓴 O 이월"""
 from dataclasses import replace
 from datetime import date, timedelta
 
@@ -35,21 +35,24 @@ def test_validator_detects_ping_pong_and_three_night_rest():
     ns = [nurse(1), nurse(2), nurse(3)]
     cells = {1: dict(zip(DAYS, [D, O, E, O])),          # 근무·휴무 교대
              2: dict(zip(DAYS, [D, E, N, O, O])),       # 매일 다른 근무
-             3: dict(zip(DAYS, [N, N, N, O, D]))}       # 야간 3일 후 OFF 1일
+             3: dict(zip(DAYS, [N, N, N, D]))}          # 야간 3일 다음 날 근무
     by = {(v.rule_id, v.nurse_id) for v in validate(Roster(NOV, ns, cells, rules(0, 0, 1), 0))}
     assert {("PING_PONG", 1), ("PING_PONG", 2), ("NIGHT_REST", 3)} <= by
-    # 2일 야간 뒤 OFF 1일은 기본(3일)에서는 허용, nights=2로 바꾸면 위반
-    two = {3: dict(zip(DAYS, [N, N, O, D, D]))}
+    # 야간 3일 뒤 OFF 1일이면 충분하다 (11/30: 2일 → 1일)
+    one_off = {3: dict(zip(DAYS, [N, N, N, O, D, D]))}
+    assert "NIGHT_REST" not in ids(validate(Roster(NOV, ns, one_off, rules(0, 0, 1), 0)))
+    # 2일 야간 다음 날 근무는 기본(3일)에서는 허용, nights=2로 바꾸면 위반
+    two = {3: dict(zip(DAYS, [N, N, D, D]))}
     assert "NIGHT_REST" not in ids(validate(Roster(NOV, ns, two, rules(0, 0, 1), 0)))
     strict = rules(0, 0, 1, NIGHT_REST={"parameters": {"nights": 2}})
     assert "NIGHT_REST" in ids(validate(Roster(NOV, ns, two, strict, 0)))
 
 
 @pytest.mark.parametrize("before,fixed,rest", [
-    ({LAST - timedelta(days=1): N, LAST: N}, {DAYS[0]: N}, (DAYS[1], DAYS[2])),   # 지난달 N N + 1일 N
-    ({LAST: N}, {DAYS[0]: N, DAYS[1]: N}, (DAYS[2], DAYS[3])),                   # 지난달 N + 1·2일 N N
+    ({LAST - timedelta(days=1): N, LAST: N}, {DAYS[0]: N}, (DAYS[1],)),   # 지난달 N N + 1일 N
+    ({LAST: N}, {DAYS[0]: N, DAYS[1]: N}, (DAYS[2],)),                   # 지난달 N + 1·2일 N N
 ])
-def test_three_nights_across_months_get_two_offs(before, fixed, rest):
+def test_three_nights_across_months_get_next_day_off(before, fixed, rest):
     ns = [nurse(i) for i in range(1, 9)]
     r = Roster(NOV, ns, {1: fixed}, rules(), 10, before={1: before})
     out = r.with_cells(generate(r, max_seconds=3))
