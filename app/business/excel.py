@@ -34,7 +34,9 @@ NAME_HEADERS = ("이름", "간호사", "성명", "사원명", "직원명")
 # 일자 머리글: "11", "11일", 요일이 붙은 "11\n수"·"11(수)"·"11 수"
 DAY_HEADER = re.compile(r"(\d{1,2})\s*일?\s*(?:[(\[]?\s*[월화수목금토일]\s*[)\]]?)?")
 SUMMARY_ROW = re.compile(r"[DEN] 인원( \(필요 \d+\))?")  # 내보내기 파일의 인원 행 (예전 파일은 "(필요 n)"이 붙는다)
-ALIASES = {"OFF": Duty.O, "/": Duty.O, "휴": Duty.O, "DAY": Duty.D, "EVE": Duty.E, "NIGHT": Duty.N}
+# 병원 근무표의 X는 휴무일(주 1회, 주휴일 O와 짝)이라 OFF로 본다 (11/30 쌤 근무표, 확신 높음).
+# C·M·Y4·M2·SD2·CS2는 뜻을 확인하기 전이라 넣지 않는다. Y(연차)는 AL이라 엑셀로 가져오지 않는다
+ALIASES = {"OFF": Duty.O, "/": Duty.O, "휴": Duty.O, "X": Duty.O, "DAY": Duty.D, "EVE": Duty.E, "NIGHT": Duty.N}
 
 
 def export_schedule(db: Session, user_id: uuid.UUID, schedule_id: uuid.UUID) -> tuple[bytes, str]:

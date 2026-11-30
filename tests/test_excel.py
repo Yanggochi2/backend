@@ -194,7 +194,9 @@ def test_import_reads_a_hospital_sheet_with_no_column_and_weekday_in_the_day_hea
     assert [r["name"] for r in p["rows"]] == [a, b]
     assert p["unresolved"]["rows"] == []
     assert sorted((c["date"][-2:], c["raw"]) for c in p["cells"] if c["rowNumber"] == 3) == [("01", "D"), ("02", "X"), ("03", "Y4")]
-    assert p["unresolved"]["codes"] == ["X", "Y4"]
+    # X는 휴무일이라 O로 맞춰 둔다. 뜻을 확인하지 못한 Y4는 직접 고른다
+    assert {"raw": "X", "dutyCode": "O"} in p["dutyMappings"]
+    assert p["unresolved"]["codes"] == ["Y4"]
 
 
 def test_import_reads_day_and_weekday_on_separate_rows_after_a_no_column():
