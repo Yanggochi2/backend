@@ -39,6 +39,12 @@ def recommend(r: Roster) -> dict:
         if d.weekday() < 5 and d not in r.holidays:
             on_d = sum(n.affiliated(d) and r.cell(n.id, d) in (None, Duty.D) for n in fixed_d)
             demand -= min(current["D"], on_d)
+    # 여성 수간호사·차지는 +1 OFF를 평일 하루에 쓰므로(11/30) 그만큼 평일 D를 덜 선다 → 교대 간호사 몫이 는다
+    for n in fixed_d:
+        mine = [d for d in days if n.affiliated(d)]
+        rest = sum(d.weekday() >= 5 or d in r.holidays for d in mine)
+        taken = sum(r.cell(n.id, d) == Duty.O for d in mine if d.weekday() < 5 and d not in r.holidays)
+        demand += max(0, off_target(r, n) - rest - taken)
     return {"recommended": rec, "current": current, "supply": supply, "demand": demand, "nightCapacity": night_cap,
             # 양수: 남는 근무일(연차·초과 D로 흘러감), 음수: 모자란 근무일(O 미사용·이월)
             "surplus": supply - demand}

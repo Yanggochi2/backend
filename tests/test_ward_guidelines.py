@@ -137,3 +137,13 @@ def test_female_charge_gets_one_weekday_off():
     # 평일 O가 목표보다 많으면 위반
     two = {1: {d: (O if d.weekday() >= 5 or d in DAYS[1:3] else D) for d in DAYS}}
     assert "OFF_TARGET" in ids(validate(Roster(NOV, ns, two, rules(2, 2, 2), 10)))
+
+
+def test_staffing_counts_female_charge_weekday_off():
+    """여성 차지가 평일 하루 쉬면 교대 간호사가 그날 D를 하나 더 서야 한다 → 적정 인원 계산에 반영"""
+    from app.domain.staffing import recommend
+    charge = replace(nurse(1), duty_role=DutyRole.CHARGE)
+    ns = [nurse(i) for i in range(2, 12)]
+    female = recommend(Roster(NOV, [charge] + ns, {}, rules(2, 2, 2), 10))
+    male = recommend(Roster(NOV, [replace(charge, gender=Gender.MALE)] + ns, {}, rules(2, 2, 2), 10))
+    assert female["demand"] == male["demand"] + 1
