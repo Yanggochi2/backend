@@ -6,7 +6,7 @@ import uuid
 from datetime import UTC, date, datetime
 from typing import Annotated
 
-from fastapi import APIRouter, Header, Query, Request, Response, UploadFile
+from fastapi import APIRouter, BackgroundTasks, Header, Query, Request, Response, UploadFile
 
 from app.business import (access, audit, auth, dashboard, excel, generations, nurse_excel, nurses, rules, sharing,
                           schedules, wards)
@@ -264,11 +264,14 @@ def take_over_lock(schedule_id: uuid.UUID, user_id: UserId, db: DB, body: s.Reas
 
 # --- 자동 생성 (GEN)
 @api.post("/wards/me/schedules/{schedule_id}/generations", status_code=202)
-def start_generation(schedule_id: uuid.UUID, user_id: UserId, db: DB, body: s.GenerationStart | None = None,
+def start_generation(schedule_id: uuid.UUID, user_id: UserId, db: DB, tasks: BackgroundTasks,
+                     body: s.GenerationStart | None = None,
                      lock: LockToken = None):
     body = body or s.GenerationStart()
     fixed = [(c.nurse_id, c.date) for c in body.fixed_cells]
-    return _d(generations.start(db, user_id, schedule_id, fixed, body.max_seconds, lock, body.allow_shortage))
+    job = generations.start(db, user_id, schedule_id, fixed, body.max_seconds, lock, body.allow_shortage)
+    tasks.add_task(generations.run, job["id"])
+    return _d(job)
 
 
 @api.get("/wards/me/generations/{job_id}")
@@ -282,8 +285,11 @@ def stop_generation(job_id: uuid.UUID, user_id: UserId, db: DB, body: s.Stop | N
 
 
 @api.post("/wards/me/generations/{job_id}/relaxations", status_code=202)
-def relax_generation(job_id: uuid.UUID, body: s.Relaxations, user_id: UserId, db: DB, lock: LockToken = None):
-    return _d(generations.relax(db, user_id, job_id, body.relaxation_ids, lock))
+def relax_generation(job_id: uuid.UUID, body: s.Relaxations, user_id: UserId, db: DB, tasks: BackgroundTasks,
+                     lock: LockToken = None):
+    job = generations.relax(db, user_id, job_id, body.relaxation_ids, lock)
+    tasks.add_task(generations.run, job["id"])
+    return _d(job)
 
 
 @api.post("/wards/me/generations/{job_id}/partial-result/apply")

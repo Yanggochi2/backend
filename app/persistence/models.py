@@ -162,6 +162,8 @@ class Schedule(Base):
     cancelled_by: Mapped[uuid.UUID | None]
     cancel_reason: Mapped[str | None] = mapped_column(String(500))
     confirm_count: Mapped[int] = mapped_column(default=0)
+    # 확정 시점에 계산한 다음 달 OFF 이월분 (간호사 ID → 일수).
+    confirmed_off_carry: Mapped[dict | None] = mapped_column(JSON)
     # SCH-11 편집 잠금. 토큰은 해시만 저장
     locked_by: Mapped[uuid.UUID | None]
     locked_at: Mapped[datetime | None]

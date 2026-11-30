@@ -43,6 +43,12 @@ class Api:
         assert r.status_code < 300 if status is None else r.status_code == status, r.text
         return r.json()["data"]
 
+    def generation(self, path, body):
+        queued = self.data("POST", path, body, status=202)
+        assert queued["status"] == "QUEUED"
+        # TestClient는 응답의 백그라운드 작업이 끝난 뒤 반환한다.
+        return self.data("GET", f"/wards/me/generations/{queued['id']}")
+
 
 @pytest.fixture(autouse=True)
 def _reset_signup_limit():

@@ -1,6 +1,15 @@
 """API-SCH-01~08 근무표 생성·조회·편집·확정"""
+import uuid
+from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
+from queue import Queue
+from time import monotonic, sleep
 
+import pytest
+from sqlalchemy import text
+
+from app.business import schedules
+from app.persistence.db import SessionLocal, engine
 from conftest import NURSE, YM, NEXT, add_nurses, confirm_schedule, err, fill_rotation, member, ward_head
 
 
@@ -100,20 +109,72 @@ def test_unused_offs_of_confirmed_month_carry_over():
     s = h.data("GET", f"/wards/me/schedules/{s['id']}")
     shift = {n["id"] for n in s["nurses"] if n["role"] != "HEAD_NURSE"}
     left = {x["nurseId"]: 20 - x["O"] for x in s["statistics"] if x["nurseId"] in shift}
-    confirm_schedule(h, s)
     after = (NEXT + timedelta(days=32)).strftime("%Y-%m")
     nxt = h.data("POST", "/wards/me/schedules", {"yearMonth": after}, status=201)
+    assert all(x["offCarry"] == 0 for x in nxt["statistics"])
+    confirm_schedule(h, s)
+    nxt = h.data("GET", f"/wards/me/schedules/{nxt['id']}")
     base = h.data("GET", f"/wards/me/off-targets/{after}")["targetCount"]
     for x in nxt["statistics"]:
         if x["nurseId"] in shift:
             assert x["offCarry"] == left[x["nurseId"]] > 0 and x["offTarget"] == min(31, base + x["offCarry"])
         else:
             assert x["offCarry"] == 0
+    h.data("POST", f"/wards/me/schedules/{s['id']}/confirmation-cancellations", {"reason": "이월 재검증"})
+    nxt = h.data("GET", f"/wards/me/schedules/{nxt['id']}")
+    assert all(x["offCarry"] == 0 for x in nxt["statistics"])
+
+
+@pytest.mark.skipif(engine.dialect.name != "postgresql", reason="PostgreSQL 행 잠금 동시성 검증")
+def test_confirm_waits_for_previous_month_cancellation_before_saving_carry():
+    h = ward_head(1, 0, 0)
+    nurse = add_nurses(h, 1)[0]
+    coverage = next(r for r in h.data("GET", "/wards/me/rules") if r["code"] == "COVERAGE")
+    h.data("PATCH", f"/wards/me/rules/{coverage['id']}", {"severity": "SOFT"})
+    nov = h.data("POST", "/wards/me/schedules", {"yearMonth": "2026-11"})
+    nov_path = f"/wards/me/schedules/{nov['id']}"
+    h.data("PATCH", "/wards/me/off-targets/2026-11", {"targetCount": 30})
+    nov = h.data("GET", nov_path)
+    h.data("PATCH", nov_path + "/cells", {"baseVersion": nov["version"], "changes": [
+        {"nurseId": nurse, "date": "2026-11-10", "dutyCode": "AL"}]})
+    confirm_schedule(h, nov)
+
+    dec = h.data("POST", "/wards/me/schedules", {"yearMonth": "2026-12"})
+    dec_path = f"/wards/me/schedules/{dec['id']}"
+    assert next(s for s in dec["statistics"] if s["nurseId"] == nurse)["offCarry"] == 1
+    h.data("PATCH", "/wards/me/off-targets/2026-12", {"targetCount": 10})
+    dec = h.data("GET", dec_path)
+    h.data("PATCH", dec_path + "/cells", {"baseVersion": dec["version"], "changes": [
+        {"nurseId": nurse, "date": c["date"], "dutyCode": "O" if int(c["date"][-2:]) <= 10 else "AL"}
+        for c in dec["cells"] if c["nurseId"] == nurse]})
+
+    user_id = uuid.UUID(h.account["id"])
+    confirm_pid = Queue()
+
+    def confirm_december():
+        with SessionLocal.begin() as db:
+            confirm_pid.put(db.scalar(text("SELECT pg_backend_pid()")))
+            return schedules.confirm(db, user_id, uuid.UUID(dec["id"]), set())
+
+    # 취소 트랜잭션은 11월 행을 보유한 채, 12월 확정 트랜잭션이 그 행에서 기다릴 때까지 커밋을 보류한다.
+    with ThreadPoolExecutor(max_workers=1) as pool, SessionLocal() as cancellation:
+        cancel_pid = cancellation.scalar(text("SELECT pg_backend_pid()"))
+        schedules.cancel_confirmation(cancellation, user_id, uuid.UUID(nov["id"]), "동시 취소 검증")
+        future = pool.submit(confirm_december)
+        waiting_pid = confirm_pid.get(timeout=5)
+        deadline = monotonic() + 5
+        while cancel_pid not in cancellation.scalar(text("SELECT pg_blocking_pids(:pid)"), {"pid": waiting_pid}):
+            assert not future.done() and monotonic() < deadline, "12월 확정이 11월 취소를 기다리지 않았습니다"
+            sleep(0.01)
+        cancellation.commit()
+        assert future.result(timeout=5)["status"] == "CONFIRMED"
+
+    jan = h.data("POST", "/wards/me/schedules", {"yearMonth": "2027-01"})
+    assert next(s for s in jan["statistics"] if s["nurseId"] == nurse)["offCarry"] == 0
+    assert h.data("GET", nov_path)["status"] == "DRAFT"
 
 
 def _assignment_count(schedule_id, nurse_id) -> int:
-    import uuid
-
     from sqlalchemy import func, select
 
     from app.persistence.db import SessionLocal

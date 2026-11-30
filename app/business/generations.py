@@ -1,25 +1,22 @@
-"""
-GEN-01·02·04 자동 생성 작업.
-ponytail: CP-SAT 생성기를 요청 안에서 시간 제한(기본 30초)까지 동기 실행하고 끝난 작업(202)을 돌려준다. QUEUED·RUNNING·중단은
-관찰되지 않는다. 솔버(CP-SAT 등)로 바꿔 수 초를 넘기면 작업 큐 + GENERATING 상태로 전환 (Yanggochi2/backend#25)
-"""
+"""GEN-01·02·04 자동 생성 작업."""
 import json
-import time
+import logging
 import uuid
-from datetime import date
+from datetime import date, timedelta
 
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.orm import Session
 
 from app.business import audit, members, rules, schedules
 from app.business.common import bad_request, conflict, iso, not_found, unprocessable
 from app.domain import generator, staffing, validator
-from app.domain.model import Cells, Duty, GenerationStatus, Severity
-from app.persistence.db import now
-from app.persistence.models import GenerationJob
+from app.domain.model import Cells, Duty, GenerationStatus, Roster, ScheduleStatus, Severity, Violation
+from app.persistence.db import SessionLocal, now
+from app.persistence.models import GenerationJob, Schedule
 
 MAX_SECONDS = 60  # 서버 설정 상한
 RUNNING = (GenerationStatus.QUEUED, GenerationStatus.RUNNING)
+log = logging.getLogger(__name__)
 
 
 def start(db: Session, user_id: uuid.UUID, schedule_id: uuid.UUID, fixed: list[tuple[uuid.UUID, date]],
@@ -30,8 +27,6 @@ def start(db: Session, user_id: uuid.UUID, schedule_id: uuid.UUID, fixed: list[t
     schedules.editable(db, s, m, lock_token, None)
     if max_seconds is not None and not 1 <= max_seconds <= MAX_SECONDS:
         raise bad_request("VALIDATION_ERROR", f"maxSeconds는 1~{MAX_SECONDS}", "maxSeconds")
-    if db.scalar(select(GenerationJob.id).where(GenerationJob.schedule_id == s.id, GenerationJob.status.in_(RUNNING))):
-        raise conflict("GENERATION_ALREADY_RUNNING", "이미 자동 생성이 진행 중입니다")
     r = schedules.roster(db, s)
     if not r.nurses:
         raise unprocessable("PRECONDITION_FAILED", "소속 간호사가 없습니다")
@@ -44,8 +39,48 @@ def start(db: Session, user_id: uuid.UUID, schedule_id: uuid.UUID, fixed: list[t
         raise unprocessable("STAFFING_SHORTAGE",
                             f"지금 인원으로는 하루 필요 인원을 채울 수 없습니다. 간호사 약 {short['nursesNeeded']}명이 더 필요합니다",
                             short)
+    # PostgreSQL의 행 잠금과 함께 SQLite에서도 한 요청만 상태를 전환할 수 있게 한다.
+    updated = db.execute(update(Schedule).where(Schedule.id == s.id, Schedule.status == ScheduleStatus.DRAFT,
+                                               Schedule.version == s.version).values(status=ScheduleStatus.GENERATING))
+    if not updated.rowcount:
+        raise conflict("GENERATION_ALREADY_RUNNING", "이미 자동 생성이 진행 중이거나 근무표가 변경되었습니다")
+    job = GenerationJob(ward_id=m.ward_id, schedule_id=s.id, created_by=user_id, base_version=s.version,
+                        max_seconds=max_seconds or min(MAX_SECONDS, max(1, int(generator.DEFAULT_SECONDS))),
+                        fixed_cells=[[str(n), d.isoformat()] for n, d in fixed],
+                        status=GenerationStatus.QUEUED, stage="QUEUED")
+    db.add(job)
+    db.flush()
+    return view(job)
 
-    started = time.monotonic()
+
+def run(job_id: uuid.UUID) -> None:
+    """응답이 커밋된 뒤 시작하고, 계산 중에는 DB 트랜잭션을 열어 두지 않는다."""
+    try:
+        with SessionLocal.begin() as db:
+            job, s = _locked_job(db, job_id)
+            if job.status != GenerationStatus.QUEUED or s.status != ScheduleStatus.GENERATING:
+                return
+            job.status, job.stage, job.started_at = GenerationStatus.RUNNING, "OPTIMIZING", now()
+            r = schedules.roster(db, s)
+
+        cells, vs, changed = _generate(r, _fixed(job), job.max_seconds)
+        with SessionLocal.begin() as db:
+            current_job, s = _locked_job(db, job_id)
+            if current_job.status != GenerationStatus.RUNNING or s.status != ScheduleStatus.GENERATING:
+                return  # 중단되거나 만료된 작업은 새 근무표를 덮어쓸 수 없다.
+            if s.version != current_job.base_version or schedules.roster(db, s) != r:
+                _failed(s, current_job, "자동 생성 중 인력·규칙·근무표가 변경되었습니다. 다시 시도해 주세요")
+                return
+            _finish(db, s, current_job, cells, vs, changed, r)
+    except Exception:
+        log.exception("자동 생성 실패 job=%s", job_id)
+        with SessionLocal.begin() as db:
+            job, s = _locked_job(db, job_id)
+            if job.status in RUNNING:
+                _failed(s, job, "자동 생성 중 오류가 발생했습니다. 다시 시도해 주세요")
+
+
+def _generate(r: Roster, fixed: list[tuple[uuid.UUID, date]], max_seconds: int) -> tuple[Cells, list[Violation], int]:
     # 연차(AL)·교육/학회(ED)와 고정 셀만 남기고 나머지를 다시 짠다
     keep = set(fixed)
     kept: Cells = {}
@@ -67,49 +102,53 @@ def start(db: Session, user_id: uuid.UUID, schedule_id: uuid.UUID, fixed: list[t
         retry_vs = validator.validate(r.with_cells(retry))
         retry_hard = [v for v in retry_vs if v.severity == Severity.HARD]
         if len(retry_hard) < len(hard):
-            cells, vs, hard = retry, retry_vs, retry_hard
-            after = r.with_cells(cells)
+            cells, vs = retry, retry_vs
             changed = sum(1 for n, row in prefer.items() for d, x in row.items() if cells.get(n, {}).get(d) != x)
+    return cells, vs, changed
+
+
+def _finish(db: Session, s: Schedule, job: GenerationJob, cells: Cells, vs: list[Violation],
+            changed: int, r: Roster) -> None:
+    hard = [v for v in vs if v.severity == Severity.HARD]
+    after = r.with_cells(cells)
     wishes = [(nurse_id, d) for nurse_id, ds in r.wish_offs.items() for d in ds]
     granted = sum(1 for nurse_id, d in wishes if after.cell(nurse_id, d) in (Duty.O, Duty.AL))
-
-    job = GenerationJob(ward_id=m.ward_id, schedule_id=s.id, created_by=user_id, base_version=s.version,
-                        max_seconds=max_seconds or MAX_SECONDS, fixed_cells=[[str(n), d.isoformat()] for n, d in fixed],
-                        hard_violation_count=len(hard),
-                        metrics={"wishOffRate": granted / len(wishes) if wishes else 1.0,
-                                 "softViolationCount": len(vs) - len(hard),
-                                 # 그대로 두라고 했지만 필수 규칙에 맞추려고 바꾼 칸 수 (화면에 알려 준다)
-                                 "changedKeptCells": changed})
+    job.hard_violation_count = len(hard)
+    job.metrics = {"wishOffRate": granted / len(wishes) if wishes else 1.0,
+                   "softViolationCount": len(vs) - len(hard), "changedKeptCells": changed}
     if hard:
         # GEN-04: 해 없음. 충돌 원인(남은 하드 위반)·완화안·부분 해를 남기고 근무표는 바꾸지 않는다
-        ids = {code: x.id for code, x in rules.rows(db, m.ward_id).items()}
-        job.status, job.stage = GenerationStatus.NO_SOLUTION, "DONE"
+        ids = {code: x.id for code, x in rules.rows(db, job.ward_id).items()}
+        job.status = GenerationStatus.NO_SOLUTION
         job.conflicts = _plain([schedules.violation_json(v, uuid.uuid5(s.id, v.key), ids) for v in hard])
         job.relaxations = [{"id": f"SOFTEN_{code}", "ruleCode": code, "ruleId": str(ids[code]),
                             "description": f"'{rules.CATALOG[code].name}' 규칙을 SOFT로 완화"}
-                           for code in sorted({v.rule_id for v in hard}) if rules.relaxable(db, m.ward_id, code)]
+                           for code in sorted({v.rule_id for v in hard}) if rules.relaxable(db, job.ward_id, code)]
         job.partial_cells = [[str(n), d.isoformat(), x] for n, row in cells.items() for d, x in row.items()]
     else:
-        job.status, job.stage = GenerationStatus.SUCCEEDED, "DONE"
+        job.status = GenerationStatus.SUCCEEDED
         schedules.replace_cells(db, s, cells)
-    job.finished_at = now()
-    db.add(job)
-    db.flush()
-    job.metrics = {**job.metrics, "elapsedSeconds": round(time.monotonic() - started, 3)}
-    audit.log(db, m.ward_id, user_id, "SCHEDULE_GENERATED", "SCHEDULE", s.id, None,
+    _complete(s, job)
+    audit.log(db, job.ward_id, job.created_by, "SCHEDULE_GENERATED", "SCHEDULE", s.id, None,
               f"job:{job.id} {job.status} hard={len(hard)}")
-    return view(job)
 
 
 def get(db: Session, user_id: uuid.UUID, job_id: uuid.UUID) -> dict:
-    return view(_job(db, members.require_head(db, user_id), job_id))
+    job = _job(db, members.require_head(db, user_id), job_id)
+    if job.status in RUNNING and _expired(job):
+        active_job(db, db.get(Schedule, job.schedule_id))
+        db.flush()
+        db.refresh(job)
+    return view(job)
 
 
 def stop(db: Session, user_id: uuid.UUID, job_id: uuid.UUID) -> dict:
     job = _job(db, members.require_head(db, user_id), job_id)
+    job, s = _locked_job(db, job.id)
     if job.status not in RUNNING:
         raise conflict("JOB_ALREADY_FINISHED", f"이미 끝난 작업입니다: {job.status}")
-    job.status, job.finished_at = GenerationStatus.STOPPED, now()
+    job.status = GenerationStatus.STOPPED
+    _complete(s, job)
     return view(job)
 
 
@@ -123,8 +162,7 @@ def relax(db: Session, user_id: uuid.UUID, job_id: uuid.UUID, relaxation_ids: li
         raise unprocessable("RELAXATION_NOT_ALLOWED", "이 작업에서 제안된 완화안이 아닙니다")
     for i in relaxation_ids:
         rules.soften(db, m, offered[i], f"자동 생성 완화안 (job:{job.id})")
-    fixed = [(uuid.UUID(n), date.fromisoformat(d)) for n, d in job.fixed_cells]
-    return start(db, user_id, job.schedule_id, fixed, job.max_seconds, lock_token, allow_shortage=True)
+    return start(db, user_id, job.schedule_id, _fixed(job), job.max_seconds, lock_token, allow_shortage=True)
 
 
 def apply_partial(db: Session, user_id: uuid.UUID, job_id: uuid.UUID, base_version: int,
@@ -149,11 +187,69 @@ def apply_partial(db: Session, user_id: uuid.UUID, job_id: uuid.UUID, base_versi
 
 def view(j: GenerationJob) -> dict:
     return {"id": j.id, "scheduleId": j.schedule_id, "status": j.status, "stage": j.stage,
-            "elapsedSeconds": (j.metrics or {}).get("elapsedSeconds", 0),
+            "elapsedSeconds": _elapsed(j),
             "progress": 100 if j.status not in RUNNING else 0, "hardViolationCount": j.hard_violation_count,
             "metrics": j.metrics, "conflicts": j.conflicts, "relaxations": j.relaxations,
             "partialResultAvailable": j.partial_cells is not None, "startedAt": iso(j.started_at),
             "finishedAt": iso(j.finished_at)}
+
+
+def active_job(db: Session, s: Schedule, *, locked: bool = False) -> GenerationJob | None:
+    if s.status != ScheduleStatus.GENERATING:
+        return None
+    query = (select(GenerationJob).where(GenerationJob.schedule_id == s.id, GenerationJob.status.in_(RUNNING))
+             .order_by(GenerationJob.started_at.desc()).limit(1).execution_options(populate_existing=True))
+    job = db.scalar(query)
+    if job is not None and not _expired(job):
+        return job
+    # 워커가 재시작되어 작업을 마치지 못한 경우에도 초안을 다시 편집할 수 있게 한다.
+    if not locked:
+        schedules.lock_row(db, s)
+        if s.status != ScheduleStatus.GENERATING:
+            return None
+        job = db.scalar(query)
+    if job is None:
+        s.status = ScheduleStatus.DRAFT
+        return None
+    if _expired(job):
+        _failed(s, job, "자동 생성 시간이 초과되었습니다. 다시 시도해 주세요")
+        return None
+    return job
+
+
+def _locked_job(db: Session, job_id: uuid.UUID) -> tuple[GenerationJob, Schedule]:
+    job = db.get(GenerationJob, job_id)
+    s = db.get(Schedule, job.schedule_id)
+    schedules.lock_row(db, s)
+    db.refresh(job)
+    return job, s
+
+
+def _fixed(job: GenerationJob) -> list[tuple[uuid.UUID, date]]:
+    return [(uuid.UUID(n), date.fromisoformat(d)) for n, d in job.fixed_cells]
+
+
+def _elapsed(job: GenerationJob) -> float:
+    if job.finished_at and "elapsedSeconds" in (job.metrics or {}):  # 기존 작업의 기록도 유지
+        return job.metrics["elapsedSeconds"]
+    return round(max(0, ((job.finished_at or now()) - job.started_at).total_seconds()), 3)
+
+
+def _expired(job: GenerationJob) -> bool:
+    # 충돌이 있으면 한 번 더 풀 수 있고 모델 구성과 커밋 시간도 필요하다.
+    return job.started_at + timedelta(seconds=2 * job.max_seconds + MAX_SECONDS) < now()
+
+
+def _complete(s: Schedule, job: GenerationJob) -> None:
+    s.status = ScheduleStatus.DRAFT
+    job.stage, job.finished_at = "COMPLETED", now()
+    job.metrics = {**job.metrics, "elapsedSeconds": _elapsed(job)}
+
+
+def _failed(s: Schedule, job: GenerationJob, message: str) -> None:
+    job.status = GenerationStatus.FAILED
+    job.conflicts = [{"message": message}]
+    _complete(s, job)
 
 
 def _job(db: Session, m: members.Member, job_id: uuid.UUID) -> GenerationJob:

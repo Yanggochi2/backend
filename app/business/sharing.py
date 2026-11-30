@@ -121,6 +121,7 @@ def get(db: Session, token: str, sort: str | None, q: str | None = None, access:
     # 화이트리스트 응답. 상태/경력/입사연도/연차 사유/계정/잠금/규칙은 노출하지 않는다.
     # AL/ED도 공개 화면에서는 부재(O)로 통일한다.
     return {"yearMonth": schedule.year_month, "status": schedule.status, "version": schedule.version,
+            "nurseCount": len(roster.nurses),
             "defaultView": "month", "defaultSort": "proficiency", "sort": order, "query": query,
             "nurses": [{"id": n.id, "name": n.name, "role": n.role, "staffType": n.staff_type,
                         "dutyRole": DutyRole.GENERAL if n.duty_role == DutyRole.PRECEPTOR else n.duty_role} for n in rows],
