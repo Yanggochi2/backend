@@ -30,6 +30,7 @@ def create(db: Session, user_id: uuid.UUID, ym: str) -> dict:
     first = parse_month(ym)
     if by_month(db, m.ward_id, first):
         raise conflict("SCHEDULE_ALREADY_EXISTS", "이미 해당 월 근무표가 있습니다")
+    require_previous_confirmed(db, m.ward_id, first)
     s = Schedule(ward_id=m.ward_id, year_month=first.strftime("%Y-%m"))
     db.add(s)
     db.flush()
@@ -422,6 +423,14 @@ def is_confirmed(db: Session, ward_id: uuid.UUID, d: date, lock: bool = False) -
     """확정·보관된 월인지. lock이면 확정(confirm)과 직렬화되도록 근무표 행을 잠근다"""
     s = by_month(db, ward_id, d.replace(day=1), lock)
     return s is not None and s.status in VISIBLE_TO_NURSES
+
+
+def require_previous_confirmed(db: Session, ward_id: uuid.UUID, first: date) -> None:
+    """지난달 남은 O는 확정본에서만 이월된다. 지난달 근무표가 있으면 확정한 뒤에 다음 달을 만들고 생성한다"""
+    prev = by_month(db, ward_id, (first - timedelta(days=1)).replace(day=1))
+    if prev is not None and prev.status not in VISIBLE_TO_NURSES:
+        raise conflict("PREVIOUS_MONTH_NOT_CONFIRMED", f"{prev.year_month} 근무표를 먼저 확정해 주세요 (남은 OFF 이월)",
+                       {"yearMonth": prev.year_month})
 
 
 def roster(db: Session, s: Schedule, *, lock_previous: bool = False) -> Roster:

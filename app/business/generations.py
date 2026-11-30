@@ -8,7 +8,7 @@ from sqlalchemy import select, update
 from sqlalchemy.orm import Session
 
 from app.business import audit, members, rules, schedules
-from app.business.common import bad_request, conflict, iso, not_found, unprocessable
+from app.business.common import bad_request, conflict, iso, not_found, parse_month, unprocessable
 from app.domain import generator, staffing, validator
 from app.domain.model import Cells, Duty, GenerationStatus, Roster, ScheduleStatus, Severity, Violation
 from app.persistence.db import SessionLocal, now
@@ -25,6 +25,7 @@ def start(db: Session, user_id: uuid.UUID, schedule_id: uuid.UUID, fixed: list[t
     m = members.require_head(db, user_id)
     s = schedules.find(db, m, schedule_id)
     schedules.editable(db, s, m, lock_token, None)
+    schedules.require_previous_confirmed(db, m.ward_id, parse_month(s.year_month))
     if max_seconds is not None and not 1 <= max_seconds <= MAX_SECONDS:
         raise bad_request("VALIDATION_ERROR", f"maxSeconds는 1~{MAX_SECONDS}", "maxSeconds")
     r = schedules.roster(db, s)

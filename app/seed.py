@@ -4,7 +4,7 @@ import os
 from sqlalchemy import select
 
 from app.business import access, auth, members, nurses, schedules
-from app.business.common import today_kst
+from app.business.common import ApiException, today_kst
 from app.domain.model import DutyRole, NurseStatus, Preset
 from app.persistence.db import Base, SessionLocal, engine
 from app.persistence.migrations import upgrade
@@ -60,7 +60,11 @@ def seed(db, head_password: str | None = None):
         if not existing[preceptor].preceptor_of:
             nurses.patch(db, actor, existing[preceptor].id, {"preceptor_of": [existing[trainee].id]}, None)
     if schedules.by_month(db, ward_id, first) is None:
-        schedules.create(db, actor, first.strftime("%Y-%m"))
+        try:
+            schedules.create(db, actor, first.strftime("%Y-%m"))
+        except ApiException as e:  # 지난달 초안이 확정 전이면 이번 달 초안은 만들지 않는다
+            if e.code != "PREVIOUS_MONTH_NOT_CONFIRMED":
+                raise
     return {**result, "headEmail": DEMO_EMAIL}
 
 
