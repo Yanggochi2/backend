@@ -165,7 +165,7 @@ def confirm(db: Session, user_id: uuid.UUID, schedule_id: uuid.UUID, acknowledge
     pending = pending_requests(db, s)
     if pending:
         raise conflict("PENDING_REQUESTS_EXIST", f"처리하지 않은 신청 {len(pending)}건이 있습니다", pending)
-    r = roster(db, s)
+    r = roster(db, s, lock_previous=True)
     vs = check(db, s, r)
     hard = [v for v in vs if v["severity"] == Severity.HARD]
     if hard:
@@ -424,7 +424,7 @@ def is_confirmed(db: Session, ward_id: uuid.UUID, d: date, lock: bool = False) -
     return s is not None and s.status in VISIBLE_TO_NURSES
 
 
-def roster(db: Session, s: Schedule) -> Roster:
+def roster(db: Session, s: Schedule, *, lock_previous: bool = False) -> Roster:
     """SCH-08: 그 달 소속이 겹친 간호사만 포함한다."""
     first = parse_month(s.year_month)
     last = month_end(first)
@@ -435,10 +435,13 @@ def roster(db: Session, s: Schedule) -> Roster:
     nurses = sorted_nurses(nurses)
     # 연속 야간·근무를 월 경계 너머로 세기 위해 이전 달 근무표를 함께 넘긴다
     prev = by_month(db, s.ward_id, (first - timedelta(days=1)).replace(day=1))
+    if lock_previous and prev is not None:
+        # 확정이 이월분을 저장하기 전에 전월 확정·취소와 직렬화한다. 잠금은 최근 달부터 잡는다.
+        lock_row(db, prev)
     carry = {}
     if prev and prev.status in VISIBLE_TO_NURSES:
         if prev.confirmed_off_carry is None:  # 마이그레이션 전에 확정된 근무표
-            carry = validator.unused_offs(roster(db, prev))
+            carry = validator.unused_offs(roster(db, prev, lock_previous=lock_previous))
         else:
             carry = {uuid.UUID(n): count for n, count in prev.confirmed_off_carry.items()}
     rows = {n.id for n in nurses}
