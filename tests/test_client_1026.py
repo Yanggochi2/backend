@@ -7,7 +7,7 @@ from sqlalchemy import create_engine, select, text
 
 from app.domain.generator import generate
 from app.domain.staffing import off_cut
-from app.domain.model import Duty, DutyRole, NurseInfo, NurseStatus, Preset, Role, Roster, Rules, Severity
+from app.domain.model import Duty, DutyRole, Gender, NurseInfo, NurseStatus, Preset, Role, Roster, Rules, Severity
 from app.domain.validator import off_target, validate
 from app.persistence.db import SessionLocal
 from app.persistence.migrations import upgrade
@@ -45,6 +45,9 @@ def test_seed_has_exactly_28_nurses_and_is_repeatable():
         assert all(60 <= n.career_months <= 72 for n in rows if n.is_preceptor)
         assert any(n.career_months == 300 and n.duty_role == DutyRole.GENERAL for n in rows)
         assert any(n.career_months == 276 and n.duty_role == DutyRole.CHARGE for n in rows)
+        # 남성이 차지·일반·신규에 섞여 있어 여성만 받는 OFF +1을 비교할 수 있다
+        male = [n for n in rows if n.gender == Gender.MALE]
+        assert len(male) == 6 and {n.duty_role for n in male} == {DutyRole.CHARGE, DutyRole.GENERAL, DutyRole.NEW}
         db.rollback()
 
 
