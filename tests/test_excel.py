@@ -1,5 +1,6 @@
 """API-SCH-09~12 엑셀 내보내기·가져오기"""
 import io
+from datetime import datetime, timedelta
 
 from openpyxl import Workbook, load_workbook
 
@@ -170,3 +171,57 @@ def test_export_follows_the_database_not_fixed_rows():
     assert h("DELETE", f"/wards/me/nurses/{nurse['id']}").status_code == 204
     gone = _export_rows(h, sid)
     assert "신규등록" not in gone and gone == {k: v for k, v in before.items() if k != "신규등록"}
+
+
+def _preview(h, schedule_id, wb) -> dict:
+    return h.data("POST", f"/wards/me/schedules/{schedule_id}/import-previews",
+                  files={"file": ("ward.xlsx", _xlsx(wb))}, status=202)
+
+
+def test_import_reads_a_hospital_sheet_with_no_column_and_weekday_in_the_day_header():
+    """병원 근무표 양식(11/30 쌤 근무표): 위에 '근무자' 줄, 앞에 No 열, 이름 머리글 '사원명', 일자 칸에 요일이 함께 있다"""
+    h = ward_head()
+    add_nurses(h, 2)
+    s = h.data("POST", "/wards/me/schedules", {"yearMonth": YM})
+    a, b = s["nurses"][0]["name"], s["nurses"][1]["name"]
+    wb = Workbook()
+    ws = wb.active
+    ws.append(["근무자", None, None, None, None, "근무표"])
+    ws.append(["No", "사원명", "1\n월", "2(화)", "3일 수"])
+    ws.append([1, a, "D", "X", "Y4"])
+    ws.append([2, b, "N", "O", None])
+    p = _preview(h, s["id"], wb)
+    assert [r["name"] for r in p["rows"]] == [a, b]
+    assert p["unresolved"]["rows"] == []
+    assert sorted((c["date"][-2:], c["raw"]) for c in p["cells"] if c["rowNumber"] == 3) == [("01", "D"), ("02", "X"), ("03", "Y4")]
+    # X는 휴무일이라 O로 맞춰 둔다. 뜻을 확인하지 못한 Y4는 직접 고른다
+    assert {"raw": "X", "dutyCode": "O"} in p["dutyMappings"]
+    assert p["unresolved"]["codes"] == ["Y4"]
+
+
+def test_import_reads_day_and_weekday_on_separate_rows_after_a_no_column():
+    h = ward_head()
+    add_nurses(h, 1)
+    s = h.data("POST", "/wards/me/schedules", {"yearMonth": YM})
+    wb = Workbook()
+    ws = wb.active
+    ws.append(["No", "직원명", 1, 2])
+    ws.append([None, None, "월", "화"])
+    ws.append([1, s["nurses"][0]["name"], "E", "E"])
+    p = _preview(h, s["id"], wb)
+    assert [r["name"] for r in p["rows"]] == [s["nurses"][0]["name"]]
+    assert len(p["cells"]) == 2
+
+
+def test_import_reads_date_valued_day_headers_and_skips_other_months():
+    """일자 칸이 날짜 값(서식만 '일+요일')인 파일. 11일~다음 달 10일 주기라면 다음 달 날짜는 이 달로 넣지 않는다"""
+    h = ward_head()
+    add_nurses(h, 1)
+    s = h.data("POST", "/wards/me/schedules", {"yearMonth": YM})
+    following = (NEXT + timedelta(days=32)).replace(day=1)  # 근무표 다음 달 1일
+    wb = Workbook()
+    ws = wb.active
+    ws.append(["No", "사원명", NEXT.replace(day=20), datetime(NEXT.year, NEXT.month, 21), following])
+    ws.append([1, s["nurses"][0]["name"], "D", "E", "N"])
+    p = _preview(h, s["id"], wb)
+    assert sorted(c["raw"] for c in p["cells"]) == ["D", "E"]

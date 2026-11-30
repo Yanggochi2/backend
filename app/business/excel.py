@@ -2,7 +2,7 @@
 import io
 import re
 import uuid
-from datetime import date
+from datetime import date, datetime
 
 from openpyxl import Workbook, load_workbook
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
@@ -29,8 +29,14 @@ NAME_COLS = 2  # 이름 · 남은 OFF (화면에서 이름 칸 옆에 남은 OFF
 LEGEND_LABEL = "범례"  # 예전 내보내기 파일의 범례 행. 이 행부터는 근무표가 아니라 설명이라 가져오기에서 읽지 않는다
 HEADER_SCAN_ROWS = 10  # 제목 줄 등이 위에 있어도 머리글 행(일자 숫자)을 찾는 범위
 # 엑셀 코드 → 듀티 제안값. 나머지는 사용자가 매핑
+# 이름 열 머리글. 병원 엑셀은 "사원명"·"직원명"을 쓰고, 앞에 "No" 같은 번호 열이 있을 수 있다 (11/30 쌤 근무표)
+NAME_HEADERS = ("이름", "간호사", "성명", "사원명", "직원명")
+# 일자 머리글: "11", "11일", 요일이 붙은 "11\n수"·"11(수)"·"11 수"
+DAY_HEADER = re.compile(r"(\d{1,2})\s*일?\s*(?:[(\[]?\s*[월화수목금토일]\s*[)\]]?)?")
 SUMMARY_ROW = re.compile(r"[DEN] 인원( \(필요 \d+\))?")  # 내보내기 파일의 인원 행 (예전 파일은 "(필요 n)"이 붙는다)
-ALIASES = {"OFF": Duty.O, "/": Duty.O, "휴": Duty.O, "DAY": Duty.D, "EVE": Duty.E, "NIGHT": Duty.N}
+# 병원 근무표의 X는 휴무일(주 1회, 주휴일 O와 짝)이라 OFF로 본다 (11/30 쌤 근무표, 확신 높음).
+# C·M·Y4·M2·SD2·CS2는 뜻을 확인하기 전이라 넣지 않는다. Y(연차)는 AL이라 엑셀로 가져오지 않는다
+ALIASES = {"OFF": Duty.O, "/": Duty.O, "휴": Duty.O, "X": Duty.O, "DAY": Duty.D, "EVE": Duty.E, "NIGHT": Duty.N}
 
 
 def export_schedule(db: Session, user_id: uuid.UUID, schedule_id: uuid.UUID) -> tuple[bytes, str]:
@@ -134,7 +140,7 @@ def _write_schedule(ws, r) -> None:
 
 def create_preview(db: Session, user_id: uuid.UUID, schedule_id: uuid.UUID, data: bytes) -> dict:
     """
-    행=간호사(첫 열 이름), 열=날짜(첫 행 일자). 근무표에는 아직 반영하지 않는다.
+    행=간호사(이름 머리글 열), 열=날짜(머리글 행 일자). 근무표에는 아직 반영하지 않는다.
     동명이인·미등록 이름은 자동 매칭하지 않고 nurseMappings로 지정받는다. 보호 셀(AL·소속 기간 밖)은 가져오지 않는다
     """
     m = members.require_head(db, user_id)
@@ -144,24 +150,26 @@ def create_preview(db: Session, user_id: uuid.UUID, schedule_id: uuid.UUID, data
     for n in r.nurses:
         by_name.setdefault(n.name.strip(), []).append(n.id)
     ws = _open(data)
-    # 제목 줄이 위에 있을 수 있어 일자 숫자가 있는 첫 행을 머리글로 본다
-    day_cols, header_row = {}, ws.min_row
+    # 제목 줄이 위에 있을 수 있어 이름 머리글과 일자가 함께 있는 첫 행을 머리글로 본다.
+    # 이름 열은 첫 열이 아닐 수 있다 (앞에 No 열)
+    day_cols, header_row, name_idx = {}, ws.min_row, 0
     for header in ws.iter_rows(min_row=ws.min_row, max_row=ws.min_row + HEADER_SCAN_ROWS - 1):
+        idx = next((i for i, c in enumerate(header) if _text(c.value) in NAME_HEADERS), None)
+        if idx is None:
+            continue
         candidate = {}
-        for c in header:
-            t = _text(c.value).removesuffix("일")
-            if t.isdigit() and 1 <= int(t) <= len(r.days()):
-                candidate[c.column] = r.month.replace(day=int(t))
+        for c in header[idx + 1:]:
+            if (d := _header_day(c.value, r)) is not None:
+                candidate[c.column] = d
         # 제목에 월 숫자가 따로 들어간 경우를 머리글로 오인하지 않도록 이름 열과 여러 날짜를 함께 확인한다.
-        if _text(header[0].value) in ("이름", "간호사", "성명") and len(candidate) >= 2:
-            day_cols = candidate
-            header_row = header[0].row
+        if len(candidate) >= 2:
+            day_cols, header_row, name_idx = candidate, header[0].row, idx
             break
     if not day_cols:
         raise unprocessable("INVALID_EXCEL_FORMAT", "첫 행에서 날짜 열을 찾지 못했습니다")
     rows, cells, nurse_map, duty_map = [], [], {}, {}
     for row in ws.iter_rows(min_row=header_row + 1):
-        name = _text(row[0].value) if row else ""
+        name = _text(row[name_idx].value) if len(row) > name_idx else ""
         if name == LEGEND_LABEL:
             break
         if not name or SUMMARY_ROW.fullmatch(name):  # 요일 줄은 이름 칸이 비어 있어 여기서 건너뛴다
@@ -256,6 +264,18 @@ def _view(p: ImportPreview) -> dict:
                                                                                     key=lambda x: int(x[0]))],
             "dutyMappings": [{"raw": k, "dutyCode": v} for k, v in sorted(p.duty_mappings.items())],
             "unresolved": _unresolved(p), "createdAt": p.created_at.isoformat() + "Z"}
+
+
+def _header_day(v, r) -> date | None:
+    """머리글 칸의 일자. 날짜 값이면 그 날짜가 이 근무표 달일 때만 (11일~다음 달 10일 같은 주기의 다음 달 날짜를 같은 달로 넣지 않는다)"""
+    if isinstance(v, datetime):
+        v = v.date()
+    if isinstance(v, date):
+        return v if (v.year, v.month) == (r.month.year, r.month.month) else None
+    m = DAY_HEADER.fullmatch(_text(v))
+    if m and 1 <= int(m.group(1)) <= len(r.days()):
+        return r.month.replace(day=int(m.group(1)))
+    return None
 
 
 def _suggest(raw: str) -> Duty | None:
