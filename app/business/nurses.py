@@ -8,11 +8,11 @@ from sqlalchemy.orm import Session
 from app.business import audit, members, schedules, wards
 from app.business.common import (bad_request, conflict, iso, not_found, page, today_kst, unprocessable)
 from app.business.members import Member
-from app.domain.model import DutyRole, NurseStatus, Role, StaffType
+from app.domain.model import DutyRole, Gender, NurseStatus, Role, StaffType
 from app.domain.nurse_sort import sorted_nurses
 from app.persistence.models import Nurse, WorkRequest
 
-FIELDS = {"name": "name", "staffType": "staff_type", "dutyRole": "duty_role", "status": "status", "joinedYear": "joined_year",
+FIELDS = {"name": "name", "staffType": "staff_type", "gender": "gender", "dutyRole": "duty_role", "status": "status", "joinedYear": "joined_year",
           "isPreceptor": "is_preceptor", "careerMonths": "career_months", "skillLevel": "skill_level",
           "affiliationStart": "affiliation_start", "affiliationEnd": "affiliation_end", "preceptorOf": "preceptor_of"}
 
@@ -157,7 +157,7 @@ def _purge(db: Session, m: Member, user_id: uuid.UUID, n: Nurse) -> None:
 
 def view(n: Nurse, full: bool) -> dict:
     """관리자 간호사 응답. 입사일 원본은 유지하되 연도만 공개한다."""
-    v = {"id": n.id, "name": n.name, "role": n.role, "staffType": n.staff_type,
+    v = {"id": n.id, "name": n.name, "role": n.role, "staffType": n.staff_type, "gender": n.gender,
          "dutyRole": DutyRole.GENERAL if n.duty_role == DutyRole.PRECEPTOR else n.duty_role,
          "affiliationStart": iso(n.affiliation_start), "affiliationEnd": iso(n.affiliation_end),
          "status": None, "joinedYear": None, "isPreceptor": n.is_preceptor or n.duty_role == DutyRole.PRECEPTOR, "careerMonths": None, "skillLevel": None, "preceptorOf": None,
@@ -170,6 +170,7 @@ def view(n: Nurse, full: bool) -> dict:
 
 
 def _apply(db: Session, m: Member, n: Nurse, f: dict) -> None:
+    f = {"gender": n.gender or Gender.FEMALE, **f}  # 엑셀 가져오기·시드는 성별을 안 준다
     if f["status"] == NurseStatus.RETIRED:
         raise unprocessable("BUSINESS_RULE_VIOLATION", "퇴사는 퇴사 처리 API를 사용하세요")
     if f["affiliation_end"] and f["affiliation_end"] < f["affiliation_start"]:

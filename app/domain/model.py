@@ -25,6 +25,12 @@ class Role(StrEnum):
     NURSE = "NURSE"
 
 
+class Gender(StrEnum):
+    """월 O 목표의 +1(보건휴가)은 여성만 받는다"""
+    FEMALE = "FEMALE"
+    MALE = "MALE"
+
+
 class StaffType(StrEnum):
     """직종. 권한(Role)·배정 역할(DutyRole)과 분리한다."""
     NURSE = "NURSE"
@@ -189,6 +195,7 @@ class NurseInfo:
     is_preceptor: bool = False
     skill_level: int = 3  # 숙련도 1~5 (SKILL_MIX)
     staff_type: StaffType = StaffType.NURSE
+    gender: Gender = Gender.FEMALE
 
     @property
     def weekday_only(self) -> bool:

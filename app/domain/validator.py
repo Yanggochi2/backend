@@ -3,7 +3,7 @@ from collections import Counter
 from dataclasses import replace
 from datetime import date, timedelta
 
-from app.domain.model import (NIGHT_ONLY_MAX_NIGHTS, SENIOR_ROLES, Duty, DutyRole, NurseStatus, Roster, Severity,
+from app.domain.model import (NIGHT_ONLY_MAX_NIGHTS, SENIOR_ROLES, Duty, DutyRole, Gender, NurseStatus, Roster, Severity,
                               StaffType, Violation)
 from app.domain.rule_engine import assignment_violations
 
@@ -86,7 +86,9 @@ def off_target(r: Roster, n) -> int:
         return len(days)
     if n.weekday_only:
         return sum(d.weekday() >= 5 or d in r.holidays for d in days)
-    target = (r.off_target * len(days) + len(r.days()) // 2) // len(r.days())
+    # 월 목표(주말∪공휴일 + 1)의 +1은 여성만 받는다
+    base = r.off_target - (n.gender == Gender.MALE and r.off_target > 0)
+    target = (base * len(days) + len(r.days()) // 2) // len(r.days())
     # 확정된 지난달에 다 못 쓴 O는 이번 달 목표에 더한다 (소속 일수를 넘지 않게)
     target = min(len(days), target + r.off_carry.get(n.id, 0))
     if n.duty_role == DutyRole.NIGHT_ONLY and r.off_target > 0:

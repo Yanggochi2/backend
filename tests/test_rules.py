@@ -134,3 +134,28 @@ def isolated_rules(*args):
     rules = Rules.preset(*args)
     rules.settings["OFF_TARGET"] = replace(rules.settings["OFF_TARGET"], enabled=False)
     return rules
+
+
+def test_night_rest_is_locked_hard():
+    from conftest import err, ward_head
+    h = ward_head(1, 1, 1)
+    rule = next(r for r in h.data("GET", "/wards/me/rules") if r["code"] == "NIGHT_REST")
+    assert rule["locked"] is True
+    err(h("PATCH", f"/wards/me/rules/{rule['id']}", {"enabled": False}), 409, "RULE_CONFLICT")
+    err(h("PATCH", f"/wards/me/rules/{rule['id']}", {"severity": "SOFT"}), 409, "RULE_CONFLICT")
+
+
+def test_migration_turns_old_disabled_locked_rule_back_on():
+    from sqlalchemy import text
+    from app.persistence.db import engine
+    from app.persistence.migrations import upgrade
+    from conftest import ward_head
+    h = ward_head(1, 1, 1)
+    rule = next(r for r in h.data("GET", "/wards/me/rules") if r["code"] == "NIGHT_REST")
+    with engine.begin() as c:  # UUID 저장 형식은 DB마다 다르다 (SQLite 32자리 hex / PostgreSQL uuid)
+        hit = sum(c.execute(text("UPDATE ward_rules SET enabled = FALSE, severity = 'SOFT' WHERE CAST(id AS VARCHAR(36)) = :id"),
+                            {"id": i}).rowcount for i in (rule["id"], rule["id"].replace("-", "")))
+    assert hit == 1
+    upgrade(engine)
+    rule = next(r for r in h.data("GET", "/wards/me/rules") if r["code"] == "NIGHT_REST")
+    assert rule["enabled"] is True and rule["severity"] == "HARD"

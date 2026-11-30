@@ -195,3 +195,12 @@ def test_delete_without_confirmed_history_removes_row_and_draft_cells():
     again = h.data("POST", "/wards/me/nurses", body, status=201)
     s = h.data("GET", f"/wards/me/schedules/{s['id']}")
     assert [n["id"] for n in s["nurses"] if n["name"] == "반복이"] == [again["id"]]
+
+
+def test_gender_defaults_female_and_is_editable():
+    h = ward_head(1, 1, 1)
+    n = h.data("POST", "/wards/me/nurses", {**NURSE, "name": "남자", "gender": "MALE"}, status=201)
+    assert n["gender"] == "MALE"
+    assert h.data("POST", "/wards/me/nurses", {**NURSE, "name": "기본"}, status=201)["gender"] == "FEMALE"
+    p = h.data("PATCH", f"/wards/me/nurses/{n['id']}", {"gender": "FEMALE", "version": n["version"]})
+    assert p["nurse"]["gender"] == "FEMALE"

@@ -5,7 +5,7 @@ from typing import Annotated
 from sqlalchemy import JSON, Enum, ForeignKey, Index, String, UniqueConstraint, text
 from sqlalchemy.orm import Mapped, mapped_column
 
-from app.domain.model import (AccountStatus, Duty, DutyRole, GenerationStatus, NotificationType, NurseInfo,
+from app.domain.model import (AccountStatus, Duty, DutyRole, Gender, GenerationStatus, NotificationType, NurseInfo,
                               NurseStatus, RequestStatus, RequestType, Role, ScheduleStatus, Severity, StaffType)
 from app.persistence.db import Base, now
 
@@ -112,6 +112,7 @@ class Nurse(Base):
     staff_type: Mapped[StaffType] = mapped_column(_enum(StaffType), default=StaffType.NURSE,
                                                   server_default=StaffType.NURSE.value)
     duty_role: Mapped[DutyRole] = mapped_column(_enum(DutyRole), default=DutyRole.GENERAL)
+    gender: Mapped[Gender] = mapped_column(_enum(Gender), default=Gender.FEMALE, server_default=Gender.FEMALE.value)
     status: Mapped[NurseStatus] = mapped_column(_enum(NurseStatus), default=NurseStatus.ACTIVE)
     joined_at: Mapped[date]
     is_preceptor: Mapped[bool] = mapped_column(default=False, server_default=text("false"))
@@ -130,7 +131,7 @@ class Nurse(Base):
         return NurseInfo(self.id, self.name, self.duty_role, self.status, self.affiliation_start,
                          self.affiliation_end, frozenset(uuid.UUID(x) for x in self.preceptor_of or []),
                          self.role, self.career_months, self.is_preceptor or self.duty_role == DutyRole.PRECEPTOR,
-                         self.skill_level, self.staff_type)
+                         self.skill_level, self.staff_type, self.gender)
 
 
 class Holiday(Base):

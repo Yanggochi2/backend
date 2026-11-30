@@ -8,7 +8,7 @@ from pydantic import (AfterValidator, BaseModel, ConfigDict, EmailStr, Field, St
                       StringConstraints, field_validator)
 from pydantic.alias_generators import to_camel
 
-from app.domain.model import Duty, DutyRole, NurseStatus, Preset, Severity, StaffType
+from app.domain.model import Duty, DutyRole, Gender, NurseStatus, Preset, Severity, StaffType
 
 Name = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=50)]
 NonBlank = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=100)]
@@ -80,6 +80,7 @@ class NurseFields(Body):
 class NurseCreate(NurseFields):
     name: Name
     staff_type: StaffType = StaffType.NURSE
+    gender: Gender = Gender.FEMALE
     duty_role: DutyRole = DutyRole.GENERAL
     status: NurseStatus
     joined_year: StrictInt
@@ -96,6 +97,7 @@ class NursePatch(NurseFields):
     model_config = ConfigDict(alias_generator=to_camel, populate_by_name=True, extra="forbid")
     name: Name | None = None
     staff_type: StaffType | None = None
+    gender: Gender | None = None
     duty_role: DutyRole | None = None
     status: NurseStatus | None = None
     joined_year: StrictInt | None = None

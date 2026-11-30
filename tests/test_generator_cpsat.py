@@ -50,19 +50,19 @@ def test_small_ward_keeps_every_hard_rule():
     for n in ns:
         xs = seq(out, n.id)
         assert all((a, b) not in REVERSE for a, b in zip(xs, xs[1:])), f"{n.id} 역순환"
-        for i in range(2, len(xs) - 2):
-            if xs[i - 2] == xs[i - 1] == xs[i] == Duty.N and xs[i + 1] != Duty.N:
-                assert not xs[i + 1].is_work and not xs[i + 2].is_work, f"{n.id} 야간 3일 후 휴식"
+        for i in range(2, len(xs) - 1):
+            if xs[i - 2] == xs[i - 1] == xs[i] == Duty.N:
+                assert not xs[i + 1].is_work, f"{n.id} 야간 3일 다음 날 OFF"
     assert all(x == Duty.D for x in seq(out, 1) if x.is_work), "차지는 D만"
     assert Duty.N not in seq(out, 2), "임신 중 야간 없음"
 
 
 def test_continues_last_month_nights():
     ns = [nurse(i) for i in range(1, 13)]
-    # 지난달 말 N N N → 연속 야간 3일을 채웠으므로 1·2일은 OFF (야간 후 휴식)
+    # 지난달 말 N N N → 연속 야간 3일을 채웠으므로 1일은 OFF (야간 후 휴식)
     before = {1: {NOV - timedelta(days=k): Duty.N for k in (1, 2, 3)}}
     out, vs = run(Roster(NOV, ns, {}, rules(2, 2, 2), 8, before=before))
-    assert hard(vs) == [] and out.cell(1, DAYS[0]) == Duty.O and out.cell(1, DAYS[1]) == Duty.O
+    assert hard(vs) == [] and out.cell(1, DAYS[0]) == Duty.O
 
 
 def test_on_leave_nurse_is_off_and_shortage_still_returns_cells():

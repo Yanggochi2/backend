@@ -263,8 +263,6 @@ class _Model:
             nn = [self.lit(n, d, Duty.N) for d in t[i - k + 1:i + 1]]
             for x in (Duty.D, Duty.E, Duty.ED):
                 self.forbid(nn + [self.lit(n, t[i + 1], x)], w)
-            if i + 2 < len(t):
-                self.forbid(nn + [_neg(self.lit(n, t[i + 1], Duty.N)), self.lit(n, t[i + 2], WORK)], w)
         w = self.weight("PING_PONG")
         if w is not SKIP:
             # 한 번의 연속 근무 안에 D와 N이 함께 있으면 안 된다 (DDEEN, DDNN 등). 휴무 없이 D 다음 N까지의 구간을 막는다
