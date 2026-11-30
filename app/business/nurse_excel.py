@@ -10,12 +10,12 @@ from sqlalchemy.orm import Session
 
 from app.business import members, nurses
 from app.business.common import ApiException, today_kst, unprocessable
-from app.domain.model import DutyRole, NurseStatus, StaffType
+from app.domain.model import DutyRole, Gender, NurseStatus, StaffType
 
 XLSX = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
 MAX_ROWS = 500
 HEADERS = ("이름", "입사연도", "직종", "직급", "프리셉터", "총 경력(년)", "총 경력(개월)",
-           "상태", "소속 시작일")
+           "상태", "소속 시작일", "성별")
 REQUIRED_HEADERS = HEADERS
 ROLE_ALIASES = {
     "일반": DutyRole.GENERAL, "GENERAL": DutyRole.GENERAL,
@@ -28,6 +28,10 @@ STATUS_ALIASES = {
     "재직": NurseStatus.ACTIVE, "ACTIVE": NurseStatus.ACTIVE,
     "임신": NurseStatus.PREGNANT, "PREGNANT": NurseStatus.PREGNANT,
     "휴직": NurseStatus.ON_LEAVE, "ON_LEAVE": NurseStatus.ON_LEAVE,
+}
+GENDER_ALIASES = {
+    "여성": Gender.FEMALE, "여": Gender.FEMALE, "FEMALE": Gender.FEMALE,
+    "남성": Gender.MALE, "남": Gender.MALE, "MALE": Gender.MALE,
 }
 STAFF_ALIASES = {
     "간호사": StaffType.NURSE, "NURSE": StaffType.NURSE,
@@ -47,17 +51,18 @@ def template(db: Session, user_id: uuid.UUID) -> bytes:
     ws.title = "간호사 등록"
     ws.append(HEADERS)
     ws.freeze_panes = "A2"
-    ws.auto_filter.ref = f"A1:I{MAX_ROWS + 1}"
+    ws.auto_filter.ref = f"A1:J{MAX_ROWS + 1}"
     for cell in ws[1]:
         cell.font = Font(bold=True, color="FFFFFF")
         cell.fill = PatternFill("solid", fgColor="4472C4")
-    widths = (16, 12, 20, 16, 14, 14, 16, 14, 16)
-    for column, width in zip("ABCDEFGHI", widths):
+    widths = (16, 12, 20, 16, 14, 14, 16, 14, 16, 10)
+    for column, width in zip("ABCDEFGHIJ", widths):
         ws.column_dimensions[column].width = width
     for column, values, allow_blank in (("C", '"NURSE,NURSING_ASSISTANT"', False),
                                         ("D", '"GENERAL,CHARGE,NEW,NIGHT_ONLY"', True),
                                         ("E", '"Y,N"', True),
-                                        ("H", '"ACTIVE,PREGNANT,ON_LEAVE"', False)):
+                                        ("H", '"ACTIVE,PREGNANT,ON_LEAVE"', False),
+                                        ("J", '"여성,남성"', False)):
         validation = DataValidation(type="list", formula1=values, allow_blank=allow_blank)
         ws.add_data_validation(validation)
         validation.add(f"{column}2:{column}{MAX_ROWS + 1}")
@@ -76,6 +81,7 @@ def template(db: Session, user_id: uuid.UUID) -> bytes:
         ("총 경력(개월)", "필수, 0~11 정수", "6"),
         ("상태", "ACTIVE/PREGNANT/ON_LEAVE", "ACTIVE"),
         ("소속 시작일", "YYYY-MM-DD", "2026-01-01"),
+        ("성별", "필수, 여성/남성 (월 OFF의 +1은 여성만)", "여성"),
     ]
     for row in guide_rows:
         guide.append(row)
@@ -177,6 +183,7 @@ def _parse(values: dict) -> dict:
         role = _enum(values["직급"], "직급", ROLE_ALIASES)
         is_preceptor = _boolean(values["프리셉터"], "프리셉터")
     status = _enum(values["상태"], "상태", STATUS_ALIASES)
+    gender = _enum(values["성별"], "성별", GENDER_ALIASES)
     joined_year = _integer(values["입사연도"], "입사연도")
     if not 1900 <= joined_year <= today_kst().year:
         raise RowError("입사연도", f"1900~{today_kst().year} 범위여야 합니다")
@@ -197,7 +204,7 @@ def _parse(values: dict) -> dict:
         field = "숙련도" if api_field == "skillLevel" else "총 경력"
         raise RowError(field, error.message) from None
     start = _date(values["소속 시작일"], "소속 시작일")
-    return {"name": name, "staff_type": staff_type, "duty_role": role, "status": status, "joined_year": joined_year,
+    return {"name": name, "staff_type": staff_type, "gender": gender, "duty_role": role, "status": status, "joined_year": joined_year,
             "is_preceptor": is_preceptor, "career_months": career_months, "affiliation_start": start}
 
 

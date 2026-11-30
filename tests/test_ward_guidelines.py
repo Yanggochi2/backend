@@ -5,7 +5,7 @@ from datetime import date, timedelta
 import pytest
 
 from app.domain.generator import generate
-from app.domain.model import Duty, DutyRole, NurseInfo, NurseStatus, Preset, Role, Roster, Rules, Severity
+from app.domain.model import Duty, DutyRole, Gender, NurseInfo, NurseStatus, Preset, Role, Roster, Rules, Severity
 from app.domain.rule_catalog import parameters
 from app.domain.staffing import off_cut
 from app.domain.validator import off_target, skill_mix, unused_offs, validate
@@ -111,3 +111,8 @@ def test_generator_gives_carried_offs():
 def test_rejects_bad_parameters(code, bad):
     with pytest.raises(ValueError):
         parameters(code, bad)
+
+
+def test_off_target_plus_one_is_female_only():
+    r = Roster(NOV, [nurse(1), replace(nurse(2), gender=Gender.MALE)], {}, rules(1, 0, 0), 10)  # 주말 9 + 1
+    assert off_target(r, r.nurses[0]) == 10 and off_target(r, r.nurses[1]) == 9

@@ -16,7 +16,8 @@ def _template(h):
 
 
 def _put(sheet, row: int, values) -> None:
-    """양식에 미리 서식이 잡힌 2~501행에 사용자가 입력하듯 값을 쓴다"""
+    """양식에 미리 서식이 잡힌 2~501행에 사용자가 입력하듯 값을 쓴다. 성별을 빼면 여성"""
+    values = list(values) + ["여성"] * (len(values) == 9)
     for column, value in enumerate(values, start=1):
         sheet.cell(row, column, value)
 
@@ -33,7 +34,7 @@ def test_download_template_and_import_nurses_atomically():
     workbook = _template(h)
     sheet = workbook["간호사 등록"]
     assert [cell.value for cell in sheet[1]] == [
-        "이름", "입사연도", "직종", "직급", "프리셉터", "총 경력(년)", "총 경력(개월)", "상태", "소속 시작일"]
+        "이름", "입사연도", "직종", "직급", "프리셉터", "총 경력(년)", "총 경력(개월)", "상태", "소속 시작일", "성별"]
     _put(sheet, 2, ["김차지", year - 6, "NURSE", "CHARGE", "N", 6, 0, "ACTIVE", "2025-01-01"])
     _put(sheet, 3, ["이프리", year - 5, "NURSE", "GENERAL", "Y", 5, 0, "ACTIVE", "2025-01-01"])
     _put(sheet, 4, ["박조무", year - 1, "NURSING_ASSISTANT", None, None, 1, 0, "ACTIVE",
@@ -125,4 +126,17 @@ def test_committed_sample_workbook_can_be_uploaded():
     assert {name: row["careerMonths"] for name, row in created.items()} == {
         "김차지": 72, "이프리": 60, "박신규": 3, "최조무": 12,
     }
-    assert created["박신규"]["skillLevel"] == 1
+    assert created["박신규"]["skillLevel"] == 1 and created["박신규"]["gender"] == "MALE"
+
+
+def test_import_reads_gender_and_requires_it():
+    h = ward_head()
+    year = today_kst().year
+    workbook = _template(h)
+    sheet = workbook["간호사 등록"]
+    _put(sheet, 2, ["남간호", year - 2, "NURSE", "GENERAL", "N", 2, 0, "ACTIVE", "2025-01-01", "남성"])
+    result = h.data("POST", "/wards/me/nurses/import.xlsx", files={"file": ("n.xlsx", _bytes(workbook))}, status=201)
+    assert result["nurses"][0]["gender"] == "MALE"
+    workbook = _template(h)
+    _put(workbook["간호사 등록"], 2, ["무성별", year - 2, "NURSE", "GENERAL", "N", 2, 0, "ACTIVE", "2025-01-01", None])
+    err(h("POST", "/wards/me/nurses/import.xlsx", files={"file": ("n.xlsx", _bytes(workbook))}), 422, "INVALID_NURSE_EXCEL")

@@ -6,7 +6,7 @@ GEN-01 대체 생성기 (CP-SAT이 시간 안에 해를 못 찾을 때). 날짜 
 """
 from app.domain.model import Cells, Duty, DutyRole, NurseStatus, Roster, StaffType
 from app.domain.rule_engine import can_assign
-from app.domain.validator import coverage
+from app.domain.validator import coverage, off_target
 
 
 def generate(r: Roster) -> Cells:
@@ -15,7 +15,7 @@ def generate(r: Roster) -> Cells:
     days = r.days()
     worked = {n.id: sum(1 for duty in cells[n.id].values() if duty.is_work) for n in r.nurses}
     work_goal = {
-        n.id: max(0, sum(n.affiliated(d) for d in days) - r.off_target)
+        n.id: max(0, sum(n.affiliated(d) for d in days) - off_target(r, n))  # 성별·이월·소속 기간 반영
         for n in r.nurses
     }
 
