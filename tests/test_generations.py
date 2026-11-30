@@ -1,14 +1,21 @@
 """API-GEN-01~05 자동 생성"""
+import uuid
+from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
+from threading import Event
 
-from conftest import NEXT, YM, add_nurses, confirm_schedule, err, ward_head
+from conftest import Api, NEXT, YM, add_nurses, confirm_schedule, err, ward_head
+
+from app.business import generations
+from app.persistence.db import SessionLocal, now
+from app.persistence.models import GenerationJob
 
 
 def test_generation_succeeds_and_applies():
     h = ward_head(2, 2, 1)
     add_nurses(h, 13)
     s = h.data("POST", "/wards/me/schedules", {"yearMonth": YM})
-    job = h.data("POST", f"/wards/me/schedules/{s['id']}/generations", {}, status=202)
+    job = h.generation(f"/wards/me/schedules/{s['id']}/generations", {})
     assert job["status"] == "SUCCEEDED" and job["hardViolationCount"] == 0 and job["progress"] == 100
     assert h.data("GET", f"/wards/me/generations/{job['id']}")["id"] == job["id"]
     err(h("POST", f"/wards/me/generations/{job['id']}/stop", {}), 409, "JOB_ALREADY_FINISHED")
@@ -37,7 +44,7 @@ def test_no_solution_partial_result_and_relaxation():
     s = h.data("POST", "/wards/me/schedules", {"yearMonth": YM})
     short = err(h("POST", f"/wards/me/schedules/{s['id']}/generations", {"maxSeconds": 10}), 422, "STAFFING_SHORTAGE")
     assert short["details"]["nursesNeeded"] > 0 and short["details"]["shortDays"] > 0
-    job = h.data("POST", f"/wards/me/schedules/{s['id']}/generations", {"maxSeconds": 10, "allowShortage": True})
+    job = h.generation(f"/wards/me/schedules/{s['id']}/generations", {"maxSeconds": 10, "allowShortage": True})
     assert job["status"] == "NO_SOLUTION" and job["partialResultAvailable"]
     assert {c["ruleCode"] for c in job["conflicts"]} == {"COVERAGE"}
     assert [x["id"] for x in job["relaxations"]] == ["SOFTEN_COVERAGE"]
@@ -49,8 +56,7 @@ def test_no_solution_partial_result_and_relaxation():
     r = h.data("POST", url, {"baseVersion": s["version"]})
     assert r["schedule"]["version"] == s["version"] + 1 and r["violations"]
     err(h("POST", url, {"baseVersion": r["schedule"]["version"]}), 404, "PARTIAL_RESULT_NOT_FOUND")
-    new = h.data("POST", f"/wards/me/generations/{job['id']}/relaxations", {"relaxationIds": ["SOFTEN_COVERAGE"]},
-                 status=202)
+    new = h.generation(f"/wards/me/generations/{job['id']}/relaxations", {"relaxationIds": ["SOFTEN_COVERAGE"]})
     assert new["status"] == "SUCCEEDED" and new["id"] != job["id"]
     cov = next(r for r in h.data("GET", "/wards/me/rules") if r["code"] == "COVERAGE")
     assert cov["severity"] == "SOFT"
@@ -62,7 +68,7 @@ def test_surplus_fixes_daily_staffing_and_carries_cut_offs():
     h = ward_head(2, 2, 1)
     add_nurses(h, 13)
     s = h.data("POST", "/wards/me/schedules", {"yearMonth": YM})
-    job = h.data("POST", f"/wards/me/schedules/{s['id']}/generations", {"maxSeconds": 15}, status=202)
+    job = h.generation(f"/wards/me/schedules/{s['id']}/generations", {"maxSeconds": 15})
     assert job["status"] == "SUCCEEDED"
     cov = h.data("GET", f"/wards/me/schedules/{s['id']}/coverage")
     for duty in "DEN":
@@ -79,3 +85,60 @@ def test_surplus_fixes_daily_staffing_and_carries_cut_offs():
     after = (NEXT + timedelta(days=32)).strftime("%Y-%m")
     nxt = h.data("POST", "/wards/me/schedules", {"yearMonth": after}, status=201)
     assert {x["nurseId"]: x["offCarry"] for x in nxt["statistics"] if x["nurseId"] in shift} == left
+
+
+def test_running_job_is_visible_and_blocks_edits_until_stopped(monkeypatch):
+    h = ward_head(1, 0, 0)
+    s = h.data("POST", "/wards/me/schedules", {"yearMonth": YM})
+    path = f"/wards/me/schedules/{s['id']}"
+    observer = Api()
+    observer.c.cookies.update(h.c.cookies)
+    started, release = Event(), Event()
+    solve = generations._generate
+
+    def paused(*args):
+        started.set()
+        assert release.wait(10)
+        return solve(*args)
+
+    monkeypatch.setattr(generations, "_generate", paused)
+    with ThreadPoolExecutor() as pool:
+        response = pool.submit(h.data, "POST", path + "/generations", {"maxSeconds": 1, "allowShortage": True}, 202)
+        try:
+            assert started.wait(5)
+            draft = observer.data("GET", path)
+            assert draft["status"] == "GENERATING"
+            assert not any(c["editable"] for c in draft["cells"])
+            job_path = f"/wards/me/generations/{draft['activeGenerationJobId']}"
+            job = observer.data("GET", job_path)
+            assert job["status"] == "RUNNING" and job["stage"] == "OPTIMIZING" and job["progress"] == 0
+            err(observer("POST", path + "/generations", {}), 409, "GENERATION_ALREADY_RUNNING")
+            err(observer("PATCH", path + "/cells", {"baseVersion": s["version"], "changes": [
+                {"nurseId": s["nurses"][0]["id"], "date": NEXT.isoformat(), "dutyCode": "O"}]}),
+                409, "GENERATION_ALREADY_RUNNING")
+            err(observer("POST", path + "/confirm", {}), 409, "GENERATION_ALREADY_RUNNING")
+            err(observer("PATCH", f"/wards/me/off-targets/{YM}", {"targetCount": 12}),
+                409, "GENERATION_ALREADY_RUNNING")
+            assert observer.data("POST", job_path + "/stop")["status"] == "STOPPED"
+        finally:
+            release.set()
+        assert response.result()["status"] == "QUEUED"
+    after = observer.data("GET", path)
+    assert after["status"] == "DRAFT" and after["activeGenerationJobId"] is None
+    assert after["version"] == s["version"] and all(c["dutyCode"] is None for c in after["cells"])
+
+
+def test_lost_background_job_expires_without_overwriting_draft(monkeypatch):
+    h = ward_head(1, 0, 0)
+    s = h.data("POST", "/wards/me/schedules", {"yearMonth": YM})
+    path = f"/wards/me/schedules/{s['id']}"
+    monkeypatch.setattr(generations, "run", lambda _: None)
+    queued = h.data("POST", path + "/generations", {"maxSeconds": 1, "allowShortage": True}, status=202)
+    job_id = uuid.UUID(queued["id"])
+    with SessionLocal.begin() as db:
+        db.get(GenerationJob, job_id).started_at = now() - timedelta(minutes=10)
+    result = h.data("GET", f"/wards/me/generations/{job_id}")
+    assert result["status"] == "FAILED" and result["finishedAt"]
+    after = h.data("GET", path)
+    assert after["status"] == "DRAFT" and after["activeGenerationJobId"] is None
+    assert after["version"] == s["version"] and all(c["dutyCode"] is None for c in after["cells"])

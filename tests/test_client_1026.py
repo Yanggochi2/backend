@@ -53,11 +53,14 @@ def test_existing_database_upgrade_preserves_data_and_is_repeatable(tmp_path):
     with engine.begin() as db:
         db.execute(text('CREATE TABLE nurses (id INTEGER PRIMARY KEY, duty_role VARCHAR(20), joined_at DATE)'))
         db.execute(text("INSERT INTO nurses VALUES (1, 'PRECEPTOR', '2020-07-15')"))
+        db.execute(text('CREATE TABLE schedules (id INTEGER PRIMARY KEY, status VARCHAR(20))'))
+        db.execute(text("INSERT INTO schedules VALUES (1, 'CONFIRMED')"))
     upgrade(engine)
     upgrade(engine)
     with engine.connect() as db:
         assert db.execute(text('SELECT joined_at, is_preceptor, staff_type FROM nurses')).one() == \
             ('2020-07-15', 1, 'NURSE')
+        assert db.execute(text('SELECT status, confirmed_off_carry FROM schedules')).one() == ('CONFIRMED', None)
 
 
 def test_28_person_roster_matches_meeting_rules():
@@ -122,7 +125,7 @@ def test_seed_generation_confirmation_and_public_view():
     manager = Api()
     manager.data('POST', '/auth/login', {'email': seeded['headEmail'], 'password': password})
     path = f'/wards/me/schedules/{schedule_id}'
-    job = manager.data('POST', path + '/generations', {'maxSeconds': 30})
+    job = manager.generation(path + '/generations', {'maxSeconds': 30})
     assert job['status'] == 'SUCCEEDED', job['conflicts'][:5]
     result = manager.data('GET', path)
     assert len(result['nurses']) == 28 and result['readiness']['hardViolations'] == 0
@@ -138,7 +141,7 @@ def test_unused_offs_allow_confirmation_and_carry_into_february():
     h = ward_head(1, 1, 1)
     add_nurses(h, 6)
     jan = h.data('POST', '/wards/me/schedules', {'yearMonth': '2027-01'}, status=201)
-    assert h.data('POST', f"/wards/me/schedules/{jan['id']}/generations", {'maxSeconds': 5})['status'] == 'SUCCEEDED'
+    assert h.generation(f"/wards/me/schedules/{jan['id']}/generations", {'maxSeconds': 5})['status'] == 'SUCCEEDED'
     jan = h.data('GET', f"/wards/me/schedules/{jan['id']}")
     nurse = next(n for n in jan['nurses'] if n['role'] != 'HEAD_NURSE')
     cut = next(s for s in jan['statistics'] if s['nurseId'] == nurse['id'])['remainingOff']  # 생성 때 덜 준 O
@@ -152,7 +155,7 @@ def test_unused_offs_allow_confirmation_and_carry_into_february():
     feb = h.data('POST', '/wards/me/schedules', {'yearMonth': '2027-02'}, status=201)
     stat = next(s for s in feb['statistics'] if s['nurseId'] == nurse['id'])
     assert stat['offCarry'] == cut + 2 and stat['offTarget'] == feb['offTarget'] + cut + 2
-    assert h.data('POST', f"/wards/me/schedules/{feb['id']}/generations", {'maxSeconds': 5})['status'] == 'SUCCEEDED'
+    assert h.generation(f"/wards/me/schedules/{feb['id']}/generations", {'maxSeconds': 5})['status'] == 'SUCCEEDED'
     feb = h.data('GET', f"/wards/me/schedules/{feb['id']}")
     o = {n['id']: sum(c['dutyCode'] == 'O' for c in feb['cells'] if c['nurseId'] == n['id'])
          for n in feb['nurses'] if n['role'] != 'HEAD_NURSE'}
@@ -170,7 +173,7 @@ def test_keep_entered_regeneration_survives_conflicting_edits_and_new_nurse():
     h = ward_head(2, 2, 2)
     add_nurses(h, 12)
     s = h.data('POST', '/wards/me/schedules', {'yearMonth': '2027-01'}, status=201)
-    assert h.data('POST', f"/wards/me/schedules/{s['id']}/generations", {'maxSeconds': 10})['status'] == 'SUCCEEDED'
+    assert h.generation(f"/wards/me/schedules/{s['id']}/generations", {'maxSeconds': 10})['status'] == 'SUCCEEDED'
     s = h.data('GET', f"/wards/me/schedules/{s['id']}")
     day = '2027-01-04'
     edits = [c['nurseId'] for c in s['cells'] if c['date'] == day and c['dutyCode'] == 'O'][:3]
@@ -179,8 +182,8 @@ def test_keep_entered_regeneration_survives_conflicting_edits_and_new_nurse():
     new = h.data('POST', '/wards/me/nurses', {**NURSE, 'name': '새사람'}, status=201)['id']
     s = h.data('GET', f"/wards/me/schedules/{s['id']}")
     before = {(c['nurseId'], c['date']): c['dutyCode'] for c in s['cells'] if c['dutyCode'] not in (None, 'AL', 'ED')}
-    job = h.data('POST', f"/wards/me/schedules/{s['id']}/generations",
-                 {'maxSeconds': 10, 'fixedCells': [{'nurseId': n, 'date': d} for n, d in before]})
+    job = h.generation(f"/wards/me/schedules/{s['id']}/generations",
+                       {'maxSeconds': 10, 'fixedCells': [{'nurseId': n, 'date': d} for n, d in before]})
     assert job['status'] == 'SUCCEEDED', job.get('conflicts')
     after = {(c['nurseId'], c['date']): c['dutyCode'] for c in h.data('GET', f"/wards/me/schedules/{s['id']}")['cells']}
     changed = [k for k, x in before.items() if after[k] != x]
@@ -193,7 +196,7 @@ def test_empty_cells_do_not_carry_whole_off_target():
     h = ward_head(1, 1, 1)
     add_nurses(h, 6)
     jan = h.data('POST', '/wards/me/schedules', {'yearMonth': '2027-01'}, status=201)
-    assert h.data('POST', f"/wards/me/schedules/{jan['id']}/generations", {'maxSeconds': 5})['status'] == 'SUCCEEDED'
+    assert h.generation(f"/wards/me/schedules/{jan['id']}/generations", {'maxSeconds': 5})['status'] == 'SUCCEEDED'
     late = h.data('POST', '/wards/me/nurses', {**NURSE, 'name': '늦게온사람'}, status=201)['id']
     jan = h.data('GET', f"/wards/me/schedules/{jan['id']}")
     assert all(c['dutyCode'] is None for c in jan['cells'] if c['nurseId'] == late)

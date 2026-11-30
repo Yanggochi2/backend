@@ -15,7 +15,7 @@ from app.business.members import Member
 from app.domain import staffing, validator
 from app.domain.nurse_sort import sorted_nurses
 from app.domain.model import (Cells, Duty, NotificationType, NurseStatus, RequestStatus, RequestType, Roster,
-                              ScheduleStatus, Severity, Violation)
+                              ScheduleStatus, Severity, StaffType, Violation)
 from app.persistence.db import now
 from app.persistence.models import Assignment, Nurse, Schedule, ScheduleShare, User, WorkRequest
 
@@ -131,12 +131,15 @@ def apply_changes(db: Session, s: Schedule, changes: list[tuple[uuid.UUID, date,
 
 
 def replace_cells(db: Session, s: Schedule, cells: Cells) -> None:
-    """자동 생성 결과 반영: 셀 전체 교체"""
+    """간호사 셀만 교체한다. 기존 조무사 기록은 보관한다."""
+    nurse_ids = set(db.scalars(select(Nurse.id).where(
+        Nurse.ward_id == s.ward_id, Nurse.staff_type == StaffType.NURSE)))
     for a in _assignments(db, s.id):
-        db.delete(a)
+        if a.nurse_id in nurse_ids:
+            db.delete(a)
     db.flush()
     db.add_all(Assignment(schedule_id=s.id, nurse_id=nurse_id, date=d, duty=duty)
-               for nurse_id, row in cells.items() for d, duty in row.items())
+               for nurse_id, row in cells.items() if nurse_id in nurse_ids for d, duty in row.items())
     touch(db, s)
 
 
@@ -153,7 +156,8 @@ def confirm(db: Session, user_id: uuid.UUID, schedule_id: uuid.UUID, acknowledge
     """SCH-07. 대기 신청 0 · 하드 위반 0이면 확정. acknowledged는 하위 호환으로 받기만 한다"""
     m = members.require_head(db, user_id)
     s = find(db, m, schedule_id)
-    db.refresh(s, with_for_update=True)  # 신청 생성(requests.create)과 직렬화: 확정 직전 들어온 신청을 놓치지 않게
+    lock_row(db, s)
+    _check_generating(db, s)
     if s.status != ScheduleStatus.DRAFT:
         raise conflict("INVALID_SCHEDULE_STATE", f"초안 상태에서만 확정할 수 있습니다. 현재: {s.status}")
     if _lock_active(s) and s.locked_by != user_id:
@@ -161,7 +165,8 @@ def confirm(db: Session, user_id: uuid.UUID, schedule_id: uuid.UUID, acknowledge
     pending = pending_requests(db, s)
     if pending:
         raise conflict("PENDING_REQUESTS_EXIST", f"처리하지 않은 신청 {len(pending)}건이 있습니다", pending)
-    vs = check(db, s)
+    r = roster(db, s)
+    vs = check(db, s, r)
     hard = [v for v in vs if v["severity"] == Severity.HARD]
     if hard:
         raise conflict("HARD_VIOLATIONS_EXIST", f"하드 위반 {len(hard)}건이 있어 확정할 수 없습니다", hard)
@@ -169,6 +174,7 @@ def confirm(db: Session, user_id: uuid.UUID, schedule_id: uuid.UUID, acknowledge
     # 위반 목록 조회는 최대 100건이라 개별 id 확인을 요구하면 100건 넘는 달은 확정할 수 없었다
     s.status, s.confirmed_at, s.confirmed_by = ScheduleStatus.CONFIRMED, now(), user_id
     s.confirm_count += 1
+    s.confirmed_off_carry = {str(n): count for n, count in validator.unused_offs(r).items()}
     _unlock(s)
     touch(db, s)
     for o in db.scalars(select(Schedule).where(Schedule.ward_id == m.ward_id, Schedule.status == ScheduleStatus.CONFIRMED,
@@ -187,7 +193,7 @@ def cancel_confirmation(db: Session, user_id: uuid.UUID, schedule_id: uuid.UUID,
     reason = require_reason(reason)
     m = members.require_head(db, user_id)
     s = find(db, m, schedule_id)
-    db.refresh(s, with_for_update=True)
+    lock_row(db, s)
     if s.status == ScheduleStatus.ARCHIVED:
         raise conflict("ARCHIVED_SCHEDULE", "다음 달이 확정되어 보관된 근무표는 취소할 수 없습니다")
     if s.status != ScheduleStatus.CONFIRMED:
@@ -196,6 +202,7 @@ def cancel_confirmation(db: Session, user_id: uuid.UUID, schedule_id: uuid.UUID,
     if share:
         db.delete(share)
     s.status = ScheduleStatus.DRAFT
+    s.confirmed_off_carry = None
     s.cancelled_at, s.cancelled_by, s.cancel_reason = now(), user_id, reason
     touch(db, s)
     audit.log(db, m.ward_id, user_id, "SCHEDULE_CONFIRMATION_CANCELLED", "SCHEDULE", s.id, "CONFIRMED",
@@ -221,13 +228,15 @@ def patch_off_target(db: Session, user_id: uuid.UUID, ym: str, target: int | Non
     s = by_month(db, m.ward_id, parse_month(ym))
     if s is None:
         raise not_found("TARGET_NOT_FOUND")
+    lock_row(db, s)
+    _check_generating(db, s)
     if s.status in VISIBLE_TO_NURSES:
         raise conflict("SCHEDULE_CONFIRMED", "확정된 근무표의 OFF 목표는 바꿀 수 없습니다")
     if target is not None and not 0 <= target <= 31:
         raise bad_request("INVALID_TARGET", "OFF 목표는 0~31", "targetCount")
     before = s.off_target
     s.off_target, s.off_target_reason = target, reason
-    db.flush()
+    touch(db, s)
     audit.log(db, m.ward_id, user_id, "OFF_TARGET_CHANGED", "SCHEDULE", s.id, before, target)
     return _off_target_view(db, s)
 
@@ -269,7 +278,8 @@ def editable(db: Session, s: Schedule, m: Member, lock_token: str | None, base_v
     근무표 변경 공통 전제: DRAFT, 잠금(활성 잠금이 있으면 그 토큰 필요), baseVersion 일치.
     잠금이 없으면 baseVersion만으로 충돌을 막는다
     """
-    db.refresh(s, with_for_update=True)  # 잠금 획득·인수와 직렬화: 오래된 잠금 상태로 판단하지 않게
+    lock_row(db, s)
+    _check_generating(db, s)
     if s.status != ScheduleStatus.DRAFT:
         raise conflict("INVALID_SCHEDULE_STATE", f"초안 상태에서만 편집할 수 있습니다. 현재: {s.status}")
     if _lock_active(s):
@@ -358,15 +368,23 @@ def clear_after(db: Session, ward_id: uuid.UUID, nurse_id: uuid.UUID, end: date)
     """
     cleared, confirmed = [], []
     for s in db.scalars(select(Schedule).where(Schedule.ward_id == ward_id,
-                                               Schedule.status.in_([ScheduleStatus.DRAFT, ScheduleStatus.CONFIRMED]))
+                                               Schedule.status.in_([ScheduleStatus.DRAFT, ScheduleStatus.GENERATING,
+                                                                    ScheduleStatus.CONFIRMED]))
                         .order_by(Schedule.year_month)):
         after = [a for a in _assignments(db, s.id) if a.nurse_id == nurse_id and a.date > end]
         if not after:
             continue
+        lock_row(db, s)
+        _check_generating(db, s)
         if s.status == ScheduleStatus.CONFIRMED:
             confirmed.append(s.year_month)
             continue
-        for a in after:
+        if s.status == ScheduleStatus.ARCHIVED:
+            confirmed.append(s.year_month)
+            continue
+        for a in _assignments(db, s.id):
+            if a.nurse_id != nurse_id or a.date <= end:
+                continue
             db.delete(a)
         touch(db, s)
         cleared.append(s.year_month)
@@ -382,13 +400,19 @@ def has_confirmed_cells(db: Session, ward_id: uuid.UUID, nurse_id: uuid.UUID) ->
 def purge_drafts(db: Session, ward_id: uuid.UUID, nurse_id: uuid.UUID) -> list[str]:
     """작성 중 근무표에서 이 간호사의 칸을 모두 지운다 (version 증가). 지운 월을 돌려준다"""
     cleared = []
-    for s in db.scalars(select(Schedule).where(Schedule.ward_id == ward_id, Schedule.status == ScheduleStatus.DRAFT)
+    for s in db.scalars(select(Schedule).where(Schedule.ward_id == ward_id,
+                                               Schedule.status.in_([ScheduleStatus.DRAFT, ScheduleStatus.GENERATING]))
                         .order_by(Schedule.year_month)):
         mine = [a for a in _assignments(db, s.id) if a.nurse_id == nurse_id]
         if not mine:
             continue
-        for a in mine:
-            db.delete(a)
+        lock_row(db, s)
+        _check_generating(db, s)
+        if s.status != ScheduleStatus.DRAFT:
+            raise conflict("INVALID_SCHEDULE_STATE", "초안 근무표만 삭제할 수 있습니다")
+        for a in _assignments(db, s.id):
+            if a.nurse_id == nurse_id:
+                db.delete(a)
         touch(db, s)
         cleared.append(s.year_month)
     return cleared
@@ -401,27 +425,36 @@ def is_confirmed(db: Session, ward_id: uuid.UUID, d: date, lock: bool = False) -
 
 
 def roster(db: Session, s: Schedule) -> Roster:
-    """SCH-08: 당시 소속 인원 기준. 퇴사자도 소속 기간이 겹치면 행으로 남는다"""
+    """SCH-08: 그 달 소속이 겹친 간호사만 포함한다."""
     first = parse_month(s.year_month)
     last = month_end(first)
-    nurses = sorted((n for n in db.scalars(select(Nurse).where(Nurse.ward_id == s.ward_id))
+    nurses = sorted((n for n in db.scalars(select(Nurse).where(Nurse.ward_id == s.ward_id,
+                                                                Nurse.staff_type == StaffType.NURSE))
                      if n.affiliation_start <= last and (n.affiliation_end is None or n.affiliation_end >= first)),
                     key=lambda n: (n.name, str(n.id)))
     nurses = sorted_nurses(nurses)
     # 연속 야간·근무를 월 경계 너머로 세기 위해 이전 달 근무표를 함께 넘긴다
     prev = by_month(db, s.ward_id, (first - timedelta(days=1)).replace(day=1))
-    # 확정된 지난달에 다 못 쓴 O는 이번 달 목표에 더한다 (지난달 이월분까지 포함해 누적)
-    # ponytail: 이월분을 저장하지 않고 확정된 달을 거슬러 올라가며 매번 계산. 느려지면 확정 시 이월분을 저장
-    carry = validator.unused_offs(roster(db, prev)) if prev and prev.status in VISIBLE_TO_NURSES else {}
-    return Roster(first, [n.info() for n in nurses], _cells(db, s.id), rules.load(db, s.ward_id),
-                  _off_target(db, s), {}, {}, _cells(db, prev.id) if prev else {},
+    carry = {}
+    if prev and prev.status in VISIBLE_TO_NURSES:
+        if prev.confirmed_off_carry is None:  # 마이그레이션 전에 확정된 근무표
+            carry = validator.unused_offs(roster(db, prev))
+        else:
+            carry = {uuid.UUID(n): count for n, count in prev.confirmed_off_carry.items()}
+    rows = {n.id for n in nurses}
+    cells = {n: row for n, row in _cells(db, s.id).items() if n in rows}
+    before = {n: row for n, row in _cells(db, prev.id).items() if n in rows} if prev else {}
+    return Roster(first, [n.info() for n in nurses], cells, rules.load(db, s.ward_id),
+                  _off_target(db, s), {}, {}, before,
                   frozenset(rules.holiday_dates(db, s.ward_id, first)), carry)
 
 
 def view(db: Session, s: Schedule, m: Member, sort: str | None = None) -> dict:
     """역할에 따라 필드 차등: 임신 여부(nightBlocked)·잠금·확정 가능 여부는 수간호사만, 통계는 본인만"""
     from app.business.nurses import normalize_sort
+    from app.business.generations import active_job
     order = normalize_sort(sort)
+    job = active_job(db, s) if m.is_head else None
     r = roster(db, s)
     r = replace(r, nurses=sorted_nurses(r.nurses, order))
     holidays = rules.holiday_dates(db, s.ward_id, r.month)
@@ -434,6 +467,7 @@ def view(db: Session, s: Schedule, m: Member, sort: str | None = None) -> dict:
             cells.append({"nurseId": n.id, "date": d.isoformat(), "dutyCode": x,
                           "editable": can_edit and n.affiliated(d)})
     return {"id": s.id, "yearMonth": s.year_month, "status": s.status, "version": s.version,
+            "nurseCount": len(r.nurses), "activeGenerationJobId": job.id if job else None,
             "defaultView": "month", "defaultSort": "proficiency", "sort": order,
             "nurses": [{"id": n.id, "name": n.name, "staffType": n.staff_type,
                         "dutyRole": "GENERAL" if n.duty_role.value == "PRECEPTOR" else n.duty_role,
@@ -463,13 +497,20 @@ def by_month(db: Session, ward_id: uuid.UUID, first: date, lock: bool = False) -
     return db.scalar(q.with_for_update() if lock else q)
 
 
+def lock_row(db: Session, s: Schedule) -> None:
+    if db.get_bind().dialect.name == "sqlite":  # SQLite는 SELECT FOR UPDATE를 지원하지 않는다.
+        db.execute(update(Schedule).where(Schedule.id == s.id).values(version=Schedule.version))
+    db.refresh(s, with_for_update=True)
+
+
 def touch(db: Session, s: Schedule) -> None:
     """
     내용이 바뀌면 version을 올린다. 읽은 버전일 때만 갱신되므로 동시 요청 중 하나는 409 (낙관적 잠금).
     잠금 획득·해제는 내용이 아니므로 버전을 올리지 않는다
     """
     db.flush()
-    n = db.execute(update(Schedule).where(Schedule.id == s.id, Schedule.version == s.version)
+    n = db.execute(update(Schedule).where(Schedule.id == s.id, Schedule.version == s.version,
+                                          Schedule.status == s.status)
                    .values(version=s.version + 1, updated_at=now())
                    .execution_options(synchronize_session=False)).rowcount
     if n != 1:
@@ -495,10 +536,18 @@ def _visible(s: Schedule | None, m: Member) -> Schedule:
 
 def _draft(db: Session, m: Member, schedule_id: uuid.UUID) -> Schedule:
     s = find(db, m, schedule_id)
-    db.refresh(s, with_for_update=True)  # 잠금 판단과 기록을 원자적으로 (동시 획득 시 한쪽만 성공)
+    lock_row(db, s)
+    _check_generating(db, s)
     if s.status != ScheduleStatus.DRAFT:
         raise conflict("INVALID_SCHEDULE_STATE", f"초안 상태에서만 가능합니다. 현재: {s.status}")
     return s
+
+
+def _check_generating(db: Session, s: Schedule) -> None:
+    from app.business.generations import active_job
+    if job := active_job(db, s, locked=True):
+        raise conflict("GENERATION_ALREADY_RUNNING", "자동 생성 중에는 근무표를 수정할 수 없습니다",
+                       {"jobId": str(job.id)})
 
 
 def _coverage(r: Roster) -> list[dict]:

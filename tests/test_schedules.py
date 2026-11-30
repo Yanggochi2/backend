@@ -100,15 +100,20 @@ def test_unused_offs_of_confirmed_month_carry_over():
     s = h.data("GET", f"/wards/me/schedules/{s['id']}")
     shift = {n["id"] for n in s["nurses"] if n["role"] != "HEAD_NURSE"}
     left = {x["nurseId"]: 20 - x["O"] for x in s["statistics"] if x["nurseId"] in shift}
-    confirm_schedule(h, s)
     after = (NEXT + timedelta(days=32)).strftime("%Y-%m")
     nxt = h.data("POST", "/wards/me/schedules", {"yearMonth": after}, status=201)
+    assert all(x["offCarry"] == 0 for x in nxt["statistics"])
+    confirm_schedule(h, s)
+    nxt = h.data("GET", f"/wards/me/schedules/{nxt['id']}")
     base = h.data("GET", f"/wards/me/off-targets/{after}")["targetCount"]
     for x in nxt["statistics"]:
         if x["nurseId"] in shift:
             assert x["offCarry"] == left[x["nurseId"]] > 0 and x["offTarget"] == min(31, base + x["offCarry"])
         else:
             assert x["offCarry"] == 0
+    h.data("POST", f"/wards/me/schedules/{s['id']}/confirmation-cancellations", {"reason": "이월 재검증"})
+    nxt = h.data("GET", f"/wards/me/schedules/{nxt['id']}")
+    assert all(x["offCarry"] == 0 for x in nxt["statistics"])
 
 
 def _assignment_count(schedule_id, nurse_id) -> int:

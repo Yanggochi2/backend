@@ -16,3 +16,7 @@ def upgrade(engine):
             if "staff_type" not in columns:
                 connection.execute(text("ALTER TABLE nurses ADD COLUMN staff_type VARCHAR(20) NOT NULL DEFAULT 'NURSE'"))
             connection.execute(text("UPDATE nurses SET is_preceptor = TRUE, duty_role = 'GENERAL' WHERE duty_role = 'PRECEPTOR'"))
+        if "schedules" in inspect(connection).get_table_names():
+            columns = {c["name"] for c in inspect(connection).get_columns("schedules")}
+            if "confirmed_off_carry" not in columns:
+                connection.execute(text("ALTER TABLE schedules ADD COLUMN confirmed_off_carry JSON"))
