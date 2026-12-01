@@ -287,8 +287,11 @@ class _Model:
                         self.forbid([self.lit(n, d, x) for d, x in zip(t[i - 3:i + 1], kinds)], w)
         for d in self.days:
             if n.weekday_only and n.status != NurseStatus.ON_LEAVE and (n.id, d) in self.free:
-                expected = Duty.O if d.weekday() >= 5 or d in self.r.holidays else Duty.D
-                self.forbid([_neg(self.lit(n, d, expected))], self.weight("WEEKDAY_DAY_ONLY"))
+                if d.weekday() >= 5 or d in self.r.holidays:
+                    self.forbid([_neg(self.lit(n, d, Duty.O))], self.weight("WEEKDAY_DAY_ONLY"))
+                else:  # 평일은 D 또는 O(여성의 +1 OFF). O 개수는 아래에서 목표로 묶는다
+                    for x in (Duty.E, Duty.N):
+                        self.forbid([self.lit(n, d, x)], self.weight("WEEKDAY_DAY_ONLY"))
             if n.status == NurseStatus.PREGNANT:
                 self.forbid([self.lit(n, d, Duty.N)], self.weight("PREGNANT_NIGHT"))
             if n.duty_role == DutyRole.CHARGE and self.weight("CHARGE_DAY_ONLY") is not SKIP:
@@ -316,7 +319,14 @@ class _Model:
             limit = (NIGHT_ONLY_MAX_NIGHTS if n.duty_role == DutyRole.NIGHT_ONLY
                      else self.rules.parameter("MAX_MONTHLY_NIGHTS", "max"))
             self.at_most(self.count(n, days, Duty.N), limit, w, len(days))
-        if not n.weekday_only and n.status != NurseStatus.ON_LEAVE:
+        if n.weekday_only and n.status != NurseStatus.ON_LEAVE:
+            # 수간호사·차지: O는 주말·공휴일 + (여성이면) 평일 하루. 평일 O가 목표를 넘지 않게 항상 막는다
+            rest = self.count(n, [d for d in days if n.affiliated(d)], Duty.O)
+            target = off_target(r, n)
+            self.at_most(rest, target, self.weight("WEEKDAY_DAY_ONLY"), len(days))
+            if (w := self.weight("OFF_TARGET")) is not SKIP:
+                self.at_least(rest, target, w)
+        elif n.status != NurseStatus.ON_LEAVE:
             # O는 기본 HARD·편차 0. 명시적으로 SOFT로 낮춘 경우에만 감점한다.
             rest = self.count(n, [d for d in days if n.affiliated(d)], Duty.O)
             w = self.weight("OFF_TARGET")

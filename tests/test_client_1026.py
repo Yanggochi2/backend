@@ -7,7 +7,7 @@ from sqlalchemy import create_engine, select, text
 
 from app.domain.generator import generate
 from app.domain.staffing import off_cut
-from app.domain.model import Duty, DutyRole, NurseInfo, NurseStatus, Preset, Role, Roster, Rules, Severity
+from app.domain.model import Duty, DutyRole, Gender, NurseInfo, NurseStatus, Preset, Role, Roster, Rules, Severity
 from app.domain.validator import off_target, validate
 from app.persistence.db import SessionLocal
 from app.persistence.migrations import upgrade
@@ -45,6 +45,9 @@ def test_seed_has_exactly_28_nurses_and_is_repeatable():
         assert all(60 <= n.career_months <= 72 for n in rows if n.is_preceptor)
         assert any(n.career_months == 300 and n.duty_role == DutyRole.GENERAL for n in rows)
         assert any(n.career_months == 276 and n.duty_role == DutyRole.CHARGE for n in rows)
+        # 남성이 차지·일반·신규에 섞여 있어 여성만 받는 OFF +1을 비교할 수 있다
+        male = [n for n in rows if n.gender == Gender.MALE]
+        assert len(male) == 6 and {n.duty_role for n in male} == {DutyRole.CHARGE, DutyRole.GENERAL, DutyRole.NEW}
         db.rollback()
 
 
@@ -77,8 +80,11 @@ def test_28_person_roster_matches_meeting_rules():
     assert not hard, hard[:5]
     counts = {n.id: Counter(result.cells[n.id].values()) for n in ns}
     for n in ns[:3]:
-        for d in r.days():
-            assert result.cell(n.id, d) == (Duty.O if d.weekday() >= 5 or d == holiday else Duty.D)
+        # 주말·공휴일은 O, 평일은 D. 여성(기본)이라 +1 OFF를 평일 하루 O로 쓴다 (11/30)
+        rest = [d for d in r.days() if d.weekday() >= 5 or d == holiday]
+        assert all(result.cell(n.id, d) == Duty.O for d in rest)
+        weekday = [result.cell(n.id, d) for d in r.days() if d not in rest]
+        assert set(weekday) <= {Duty.D, Duty.O} and weekday.count(Duty.O) == 1, weekday
     # O 목표 11. 남는 인력으로 적정 인원을 날마다 같게(올림) 고정하느라 모두 off_cut만큼 덜 쉴 수 있다 (11/23, 이월됨)
     fewest, most = off_cut(r)
     assert all(11 - most <= counts[n.id][Duty.O] <= 11 - fewest for n in ns[3:]), [counts[n.id][Duty.O] for n in ns[3:]]
@@ -97,9 +103,10 @@ def test_28_person_roster_matches_meeting_rules():
 def test_fixed_conflicting_charge_and_unachievable_target_are_reported():
     n = NurseInfo(1, '차지', DutyRole.CHARGE, NurseStatus.ACTIVE, date(2020, 1, 1))
     day = date(2026, 11, 2)
-    r = Roster(day.replace(day=1), [n], {1: {day: Duty.O}}, Rules.preset(Preset.STANDARD, 1, 0, 0), 10)
+    # 평일 O 하루는 여성의 +1 OFF로 허용되므로(11/30) 평일 E로 충돌을 만든다
+    r = Roster(day.replace(day=1), [n], {1: {day: Duty.E}}, Rules.preset(Preset.STANDARD, 1, 0, 0), 10)
     out = r.with_cells(generate(r, max_seconds=.3))
-    assert out.cell(1, day) == Duty.O
+    assert out.cell(1, day) == Duty.E
     assert any(v.rule_id == 'WEEKDAY_DAY_ONLY' and v.severity == Severity.HARD for v in validate(out))
 
 

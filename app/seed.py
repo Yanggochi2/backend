@@ -5,7 +5,7 @@ from sqlalchemy import select
 
 from app.business import access, auth, members, nurses, schedules
 from app.business.common import ApiException, today_kst
-from app.domain.model import DutyRole, NurseStatus, Preset
+from app.domain.model import DutyRole, Gender, NurseStatus, Preset
 from app.persistence.db import Base, SessionLocal, engine
 from app.persistence.migrations import upgrade
 from app.persistence.models import Nurse, User, Ward
@@ -24,6 +24,9 @@ GENERAL = [
     ("정소율", 9, False), ("조다은", 6, False), ("최시우", 4, False),
     ("한지후", 2, False),
 ]
+
+# 데모 인물(가상) 중 남성. 여성만 받는 OFF +1을 화면에서 비교할 수 있게 차지·일반·신규에 섞는다
+MALE = {"이차지", "권태호", "성민재", "오세훈", "전승호", "최시우"}
 
 
 def seed(db, head_password: str | None = None):
@@ -56,6 +59,11 @@ def seed(db, head_password: str | None = None):
                 status=NurseStatus.ACTIVE, joined_year=today.year - months // 12, career_months=months,
                 skill_level=min(5, 1 + months // 24), affiliation_start=first, affiliation_end=None, preceptor_of=None))
             existing[name] = db.get(Nurse, result_nurse["id"])
+    # 성별은 이미 있는 데모 간호사에도 맞춘다 (성별 도입 전에 만든 데모 병동은 모두 여성으로 채워져 있다)
+    for name, n in existing.items():
+        gender = Gender.MALE if name in MALE else Gender.FEMALE
+        if n.role != "HEAD_NURSE" and n.gender != gender:
+            nurses.patch(db, actor, n.id, {"gender": gender}, None)
     for preceptor, trainee in (("권태호", "노은서"), ("김수관", "한지후")):
         if not existing[preceptor].preceptor_of:
             nurses.patch(db, actor, existing[preceptor].id, {"preceptor_of": [existing[trainee].id]}, None)

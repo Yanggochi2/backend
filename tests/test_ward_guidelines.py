@@ -119,3 +119,31 @@ def test_rejects_bad_parameters(code, bad):
 def test_off_target_plus_one_is_female_only():
     r = Roster(NOV, [nurse(1), replace(nurse(2), gender=Gender.MALE)], {}, rules(1, 0, 0), 10)  # 주말 9 + 1
     assert off_target(r, r.nurses[0]) == 10 and off_target(r, r.nurses[1]) == 9
+
+
+def test_female_charge_gets_one_weekday_off():
+    """수간호사·차지: 주말·공휴일은 모두 O, 여성이면 +1을 평일 하루 O로 쓴다 (11/30)"""
+    charge = replace(nurse(1), duty_role=DutyRole.CHARGE)
+    male = replace(nurse(2), duty_role=DutyRole.CHARGE, gender=Gender.MALE)
+    ns = [charge, male] + [nurse(i) for i in range(3, 13)]
+    r = Roster(NOV, ns, {}, rules(2, 2, 2), 10)
+    weekend = sum(d.weekday() >= 5 for d in DAYS)
+    assert off_target(r, charge) == weekend + 1 and off_target(r, male) == weekend
+    out = r.with_cells(generate(r, max_seconds=5))
+    for n, extra in ((charge, 1), (male, 0)):
+        assert all(out.cell(n.id, d) == O for d in DAYS if d.weekday() >= 5)
+        assert sum(out.cell(n.id, d) == O for d in DAYS if d.weekday() < 5) == extra
+    assert not [v for v in validate(out) if v.rule_id in ("WEEKDAY_DAY_ONLY", "OFF_TARGET") and v.nurse_id in (1, 2)]
+    # 평일 O가 목표보다 많으면 위반
+    two = {1: {d: (O if d.weekday() >= 5 or d in DAYS[1:3] else D) for d in DAYS}}
+    assert "OFF_TARGET" in ids(validate(Roster(NOV, ns, two, rules(2, 2, 2), 10)))
+
+
+def test_staffing_counts_female_charge_weekday_off():
+    """여성 차지가 평일 하루 쉬면 교대 간호사가 그날 D를 하나 더 서야 한다 → 적정 인원 계산에 반영"""
+    from app.domain.staffing import recommend
+    charge = replace(nurse(1), duty_role=DutyRole.CHARGE)
+    ns = [nurse(i) for i in range(2, 12)]
+    female = recommend(Roster(NOV, [charge] + ns, {}, rules(2, 2, 2), 10))
+    male = recommend(Roster(NOV, [replace(charge, gender=Gender.MALE)] + ns, {}, rules(2, 2, 2), 10))
+    assert female["demand"] == male["demand"] + 1

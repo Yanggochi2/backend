@@ -16,8 +16,9 @@ def assignment_violations(r: Roster, n: NurseInfo, d: date) -> list[Violation]:
 
     if (n.weekday_only and n.status != NurseStatus.ON_LEAVE and n.affiliated(d)
             and x is not None and x not in (Duty.AL, Duty.ED)):
-        expected = Duty.O if d.weekday() >= 5 or d in r.holidays else Duty.D
-        if x != expected:
+        # 평일은 D 또는 O(여성의 +1 OFF). 평일 O 개수는 OFF_TARGET이 본다
+        allowed = (Duty.O,) if d.weekday() >= 5 or d in r.holidays else (Duty.D, Duty.O)
+        if x not in allowed:
             add("WEEKDAY_DAY_ONLY", "수간호사·차지는 평일 D, 주말·공휴일 O 근무입니다")
     if x is not None and not n.affiliated(d):
         add("OUT_OF_AFFILIATION", f"{n.name} 소속 기간 밖 배정")
