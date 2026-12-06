@@ -47,9 +47,9 @@ def assignment_violations(r: Roster, n: NurseInfo, d: date) -> list[Violation]:
     # 야간 k일(기본 3) 연속 후 다음 날은 OFF (11/30: 2일 → 1일). 지난달 말 나이트와 이어서 센다
     if x is not None and x.is_work and x != Duty.N and all(v == Duty.N for v in p[:k]):
         add("NIGHT_REST", f"야간 {k}일 연속 후 다음 날 OFF 필요")
-    # 나이트 사이 휴무가 하루뿐이면 위반 (12/1 시연: N N N O N N N). 이틀 이상 쉬고 다시 나이트
+    # 나이트 사이 휴무가 하루뿐 (12/1 시연: N N N O N N N). 이틀 이상 쉬고 다시 나이트
     if x == Duty.N and p1 is not None and not p1.is_work and p2 == Duty.N:
-        add("NIGHT_REST", "나이트 사이 휴무가 하루뿐 (이틀 이상 쉬고 다시 나이트)")
+        add("NIGHT_GAP", "나이트 사이 휴무가 하루뿐 (이틀 이상 쉬고 다시 나이트)")
     # 퐁당퐁당: 매일 다른 근무(D E N) 또는 근무·휴무 4일 교대(W O W O)
     if x is not None and p1 is not None and p2 is not None:
         if x.is_work and p1.is_work and p2.is_work and p2 != p1 != x:

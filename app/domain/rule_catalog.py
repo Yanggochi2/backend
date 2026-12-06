@@ -18,8 +18,10 @@ CATALOG = {
     "MAX_CONSECUTIVE_WORK": RuleDef("연속 근무 최대 일수", "HARD", params={"max": 5}),
     "NIGHT_TO_DAY": RuleDef("역순환 금지 (E→D, N→D, N→E)", "HARD"),
     # 나이트를 이어서 3번 하면 다음 날은 반드시 OFF (11/30: "나이트 3번당 오프 +1" 대신). 끄거나 완화할 수 없다
-    # 나이트 사이 휴무가 하루뿐이면 안 된다 (12/1 시연: N N N O N N N)
-    "NIGHT_REST": RuleDef("야간 후 휴식 (연속 뒤 OFF, 나이트 사이 이틀 이상 쉼)", "HARD", params={"nights": 3}, locked=True),
+    "NIGHT_REST": RuleDef("야간 연속 후 다음 날 OFF", "HARD", params={"nights": 3}, locked=True),
+    # 나이트 사이 휴무가 하루뿐인 N·휴무·N (12/1 시연: N N N O N N N). 자동 생성은 이 패턴을 만들지 않고(큰 감점),
+    # 손으로 짜거나 엑셀로 가져온 근무표는 경고만 한다. HARD면 예전 근무표·실제 병원 근무표의 확정이 막히기 때문이다
+    "NIGHT_GAP": RuleDef("나이트 사이 휴무 이틀 이상", "SOFT"),
     "PING_PONG": RuleDef("퐁당퐁당 금지 (근무·휴무 교대, 매일 다른 근무, 연속 근무 안에 D·N 섞임)", "HARD"),
     # 10/26: 차지는 평일 D, 주말·공휴일 O. 근무마다 차지 배치는 기본 해제.
     "WEEKDAY_DAY_ONLY": RuleDef("수간호사·차지 평일 D, 주말·공휴일 O", "HARD", locked=True),

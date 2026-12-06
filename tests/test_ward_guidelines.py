@@ -48,18 +48,22 @@ def test_validator_detects_ping_pong_and_three_night_rest():
     assert "NIGHT_REST" in ids(validate(Roster(NOV, ns, two, strict, 0)))
 
 
-def test_night_then_single_rest_day_then_night_is_a_violation():
-    """12/1 시연: 'N N N O N N N'처럼 나이트 사이 휴무가 하루뿐이면 위반. 이틀 이상 쉬면 괜찮다"""
+def test_night_then_single_rest_day_then_night_is_a_soft_warning():
+    """12/1 시연: 'N N N O N N N'처럼 나이트 사이 휴무가 하루뿐이면 NIGHT_GAP. 이틀 이상 쉬면 괜찮다.
+    손으로 짠 근무표·엑셀로 가져온 근무표의 확정을 막지 않게 SOFT 경고다"""
     ns = [nurse(1)]
-    short = {1: dict(zip(DAYS, [N, N, N, O, N, N, N]))}
-    assert "NIGHT_REST" in ids(validate(Roster(NOV, ns, short, rules(0, 0, 1), 0)))
-    single = {1: dict(zip(DAYS, [O, N, O, N, O]))}  # 나이트 하루씩이어도 사이 휴무가 하루면 위반
-    assert "NIGHT_REST" in ids(validate(Roster(NOV, ns, single, rules(0, 0, 1), 0)))
-    two_off = {1: dict(zip(DAYS, [N, N, N, O, O, N, N]))}
-    assert "NIGHT_REST" not in ids(validate(Roster(NOV, ns, two_off, rules(0, 0, 1), 0)))
-    # 지난달 마지막 날 나이트 → 1일 휴무 → 2일 나이트도 위반 (월 경계)
-    r = Roster(NOV, ns, {1: dict(zip(DAYS, [O, N]))}, rules(0, 0, 1), 0, before={1: {LAST: N}})
-    assert "NIGHT_REST" in ids(validate(r))
+
+    def gap(cells, **kw):
+        return [v for v in validate(Roster(NOV, ns, {1: dict(zip(DAYS, cells))}, rules(0, 0, 1), 0, **kw))
+                if v.rule_id == "NIGHT_GAP"]
+
+    short = gap([N, N, N, O, N, N, N])
+    assert short and all(v.severity == Severity.SOFT for v in short)
+    assert "NIGHT_REST" not in ids(validate(Roster(NOV, ns, {1: dict(zip(DAYS, [N, N, N, O, N, N, N]))}, rules(0, 0, 1), 0)))
+    assert gap([O, N, O, N, O])                     # 나이트 하루씩이어도 사이 휴무가 하루면 경고
+    assert gap([N, Duty.AL, N])                     # 연차 하루도 휴무로 본다
+    assert not gap([N, N, N, O, O, N, N])           # 이틀 쉬면 괜찮다
+    assert gap([O, N], before={1: {LAST: N}})       # 지난달 마지막 날 N → 1일 휴무 → 2일 N (월 경계)
 
 
 def test_generator_keeps_two_rest_days_between_night_blocks():
@@ -69,7 +73,15 @@ def test_generator_keeps_two_rest_days_between_night_blocks():
     for n in ns:
         row = "".join((out.cell(n.id, d) or Duty.O).value[0] for d in DAYS)
         assert "NON" not in row and "NAN" not in row, (n.id, row)
-    assert "NIGHT_REST" not in ids(validate(out))
+    assert "NIGHT_GAP" not in ids(validate(out))
+
+
+def test_greedy_fallback_avoids_night_gap():
+    from app.domain import greedy
+    ns = [nurse(i) for i in range(1, 11)]
+    r = Roster(NOV, ns, {}, rules(2, 2, 2), 10)
+    out = r.with_cells(greedy.generate(r))
+    assert "NIGHT_GAP" not in ids(validate(out))
 
 
 @pytest.mark.parametrize("before,fixed,rest", [

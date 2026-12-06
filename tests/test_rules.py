@@ -136,6 +136,30 @@ def isolated_rules(*args):
     return rules
 
 
+def test_night_gap_warns_but_does_not_block_confirm():
+    """나이트 사이 휴무 하루(NIGHT_GAP)는 SOFT라, 손으로 짠 근무표도 경고를 확인하면 확정할 수 있다 (12/1 시연)"""
+    from conftest import YM, add_nurses, ward_head
+    h = ward_head(0, 0, 1)
+    ns = add_nurses(h, 1)
+    s = h.data("POST", "/wards/me/schedules", {"yearMonth": YM})
+    days = sorted({c["date"] for c in s["cells"]})
+    pattern = ["N", "N", "O", "N", "N"] + ["O"] * (len(days) - 5)  # N N · 휴무 하루 · N N
+    off = next(r for r in h.data("GET", "/wards/me/rules") if r["code"] == "OFF_TARGET")
+    h.data("PATCH", f"/wards/me/rules/{off['id']}", {"enabled": False})
+    cov = next(r for r in h.data("GET", "/wards/me/rules") if r["code"] == "COVERAGE")
+    h.data("PATCH", f"/wards/me/rules/{cov['id']}", {"enabled": False})
+    h.data("PATCH", f"/wards/me/schedules/{s['id']}/cells",
+           {"baseVersion": s["version"], "changes": [{"nurseId": ns[0], "date": d, "dutyCode": x} for d, x in zip(days, pattern)]})
+    vs = h.data("GET", f"/wards/me/schedules/{s['id']}/violations")
+    vs = vs if isinstance(vs, list) else vs.get("items", vs.get("violations", []))
+    gap = [v for v in vs if v.get("ruleId") == "NIGHT_GAP" or v.get("ruleCode") == "NIGHT_GAP"]
+    assert gap and all(v["severity"] == "SOFT" for v in gap), vs
+    hard = [v for v in vs if v["severity"] == "HARD"]
+    assert not hard, hard
+    r = h("POST", f"/wards/me/schedules/{s['id']}/confirm", {"acknowledgedSoftViolationIds": [v["id"] for v in vs]})
+    assert r.status_code == 200, r.text
+
+
 def test_night_rest_is_locked_hard():
     from conftest import err, ward_head
     h = ward_head(1, 1, 1)
