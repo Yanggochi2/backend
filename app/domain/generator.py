@@ -263,6 +263,9 @@ class _Model:
             nn = [self.lit(n, d, Duty.N) for d in t[i - k + 1:i + 1]]
             for x in (Duty.D, Duty.E, Duty.ED):
                 self.forbid(nn + [self.lit(n, t[i + 1], x)], w)
+        # 나이트 사이 휴무가 하루뿐인 N·휴무·N을 막는다 (12/1 시연: N N N O N N N). 검증기(rule_engine)와 같은 규칙
+        for a, b, c in zip(t, t[1:], t[2:]):
+            self.forbid([self.lit(n, a, Duty.N), self.lit(n, b, REST), self.lit(n, c, Duty.N)], w)
         w = self.weight("PING_PONG")
         if w is not SKIP:
             # 한 번의 연속 근무 안에 D와 N이 함께 있으면 안 된다 (DDEEN, DDNN 등). 휴무 없이 D 다음 N까지의 구간을 막는다

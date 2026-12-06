@@ -48,6 +48,30 @@ def test_validator_detects_ping_pong_and_three_night_rest():
     assert "NIGHT_REST" in ids(validate(Roster(NOV, ns, two, strict, 0)))
 
 
+def test_night_then_single_rest_day_then_night_is_a_violation():
+    """12/1 시연: 'N N N O N N N'처럼 나이트 사이 휴무가 하루뿐이면 위반. 이틀 이상 쉬면 괜찮다"""
+    ns = [nurse(1)]
+    short = {1: dict(zip(DAYS, [N, N, N, O, N, N, N]))}
+    assert "NIGHT_REST" in ids(validate(Roster(NOV, ns, short, rules(0, 0, 1), 0)))
+    single = {1: dict(zip(DAYS, [O, N, O, N, O]))}  # 나이트 하루씩이어도 사이 휴무가 하루면 위반
+    assert "NIGHT_REST" in ids(validate(Roster(NOV, ns, single, rules(0, 0, 1), 0)))
+    two_off = {1: dict(zip(DAYS, [N, N, N, O, O, N, N]))}
+    assert "NIGHT_REST" not in ids(validate(Roster(NOV, ns, two_off, rules(0, 0, 1), 0)))
+    # 지난달 마지막 날 나이트 → 1일 휴무 → 2일 나이트도 위반 (월 경계)
+    r = Roster(NOV, ns, {1: dict(zip(DAYS, [O, N]))}, rules(0, 0, 1), 0, before={1: {LAST: N}})
+    assert "NIGHT_REST" in ids(validate(r))
+
+
+def test_generator_keeps_two_rest_days_between_night_blocks():
+    ns = [nurse(i) for i in range(1, 11)]
+    r = Roster(NOV, ns, {}, rules(2, 2, 2), 10)
+    out = r.with_cells(generate(r, max_seconds=8))
+    for n in ns:
+        row = "".join((out.cell(n.id, d) or Duty.O).value[0] for d in DAYS)
+        assert "NON" not in row and "NAN" not in row, (n.id, row)
+    assert "NIGHT_REST" not in ids(validate(out))
+
+
 @pytest.mark.parametrize("before,fixed,rest", [
     ({LAST - timedelta(days=1): N, LAST: N}, {DAYS[0]: N}, (DAYS[1],)),   # 지난달 N N + 1일 N
     ({LAST: N}, {DAYS[0]: N, DAYS[1]: N}, (DAYS[2],)),                   # 지난달 N + 1·2일 N N
