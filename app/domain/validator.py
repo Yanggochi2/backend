@@ -12,9 +12,11 @@ HARD, SOFT = Severity.HARD, Severity.SOFT
 
 def validate(r: Roster) -> list[Violation]:
     out: list[Violation] = []
-    carried: list[Violation] = []  # 다음 달로 이월되는 OFF 부족
+    off_notes: list[Violation] = []  # 이월되는 OFF 부족 또는 정원을 지키며 발생한 추가 OFF
     days = r.days()
     rules = r.rules
+    counts = {d: coverage(r, d) for d in days}
+    exact = coverage_matches(r, counts)
 
     for n in r.nurses:
         offs = 0
@@ -41,8 +43,8 @@ def validate(r: Roster) -> list[Violation]:
         if n.status != NurseStatus.ON_LEAVE and abs(offs - target) > tolerance:
             v = Violation(SOFT, "OFF_TARGET", n.id, None, None,
                           f"OFF {'과다' if offs > target else '부족'}: {offs}일 / 목표 {target}일 (허용 편차 ±{tolerance}일)")
-            # 못 쓴 O는 확정 후 다음 달로 이월되므로 확정을 막지 않는다(항상 SOFT). 과다만 규칙 강도를 따른다
-            (out if offs > target else carried).append(v)
+            # 정원이 모두 맞는 근무표의 추가 O는 정원에 맞춰 생긴 휴무로 안내한다.
+            (out if offs > target and not exact else off_notes).append(v)
         nights = sum(1 for d in days if r.cell(n.id, d) == Duty.N)
         limit = NIGHT_ONLY_MAX_NIGHTS if n.duty_role == DutyRole.NIGHT_ONLY else rules.parameter("MAX_MONTHLY_NIGHTS", "max")
         if nights > limit:
@@ -54,14 +56,13 @@ def validate(r: Roster) -> list[Violation]:
         for duty, avg in skill_mix(r, d).items():
             if abs(avg - goal) > SKILL_TOLERANCE:
                 out.append(Violation(SOFT, "SKILL_MIX", None, d, duty, f"{duty} 평균 숙련도 {avg:.1f} (목표 {goal})"))
-        count = coverage(r, d)
         for duty in (Duty.D, Duty.E, Duty.N):
-            need, have = r.required(duty, d), count.get(duty, 0)
-            if have < need:
-                direction = "부족" if have < need else "초과"
+            need, have = r.required(duty, d), counts[d].get(duty, 0)
+            if have != need:
+                code, direction = ("COVERAGE", "미달") if have < need else ("COVERAGE_EXCESS", "초과")
                 out.append(Violation(
-                    HARD, "COVERAGE", None, d, duty,
-                    f"{duty} 인원 {direction}: 필요 {need}명 / 배정 {have}명",
+                    HARD, code, None, d, duty,
+                    f"{duty} 인원 {direction}: 정원 {need}명 / 배정 {have}명",
                 ))
         for code, roles, label in (("CHARGE_EVERY_SHIFT", {DutyRole.CHARGE}, "차지"),
                                    ("SENIOR_EVERY_SHIFT", SENIOR_ROLES, "고연차(차지·프리셉터)")):
@@ -73,7 +74,7 @@ def validate(r: Roster) -> list[Violation]:
                         and r.cell(n.id, d) == duty for n in r.nurses):
                     out.append(Violation(HARD, code, None, d, duty, f"{duty} 근무에 {label} 없음"))
     return ([replace(v, severity=rules.severity_for(v.rule_id)) for v in out if rules.enabled(v.rule_id)]
-            + [v for v in carried if rules.enabled(v.rule_id)])
+            + [v for v in off_notes if rules.enabled(v.rule_id)])
 
 
 OFFISH = (Duty.O, Duty.AL)
@@ -174,6 +175,11 @@ def coverage(r: Roster, d: date) -> dict[Duty, int]:
         if n.staff_type == StaffType.NURSE and x is not None and n.affiliated(d):
             c[x] += 1
     return dict(c)
+
+
+def coverage_matches(r: Roster, counts: dict[date, dict[Duty, int]]) -> bool:
+    return all(by_shift.get(duty, 0) == r.required(duty, day)
+               for day, by_shift in counts.items() for duty in (Duty.D, Duty.E, Duty.N))
 
 
 def has_hard(vs: list[Violation]) -> bool:

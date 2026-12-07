@@ -7,7 +7,6 @@ import pytest
 from app.domain.generator import generate
 from app.domain.model import Duty, DutyRole, Gender, NurseInfo, NurseStatus, Preset, Role, Roster, Rules, Severity
 from app.domain.rule_catalog import parameters
-from app.domain.staffing import off_cut
 from app.domain.validator import off_target, skill_mix, unused_offs, validate
 
 NOV = date(2026, 11, 1)  # 일요일 시작, 주말 9일
@@ -139,10 +138,8 @@ def test_generator_gives_carried_offs():
     ns = [nurse(i) for i in range(1, 11)]
     r = Roster(NOV, ns, {}, rules(2, 2, 2), 10, off_carry={1: 2})
     out = r.with_cells(generate(r, max_seconds=5))
-    # 이월 2개가 목표에 더해진다(12). 인력이 남아 적정 인원을 올림으로 고정하면 모두 같이 off_cut만큼 덜 쉰다 (11/23)
-    fewest, most = off_cut(r)
-    assert 12 - most <= sum(out.cell(1, d) == O for d in DAYS) <= 12 - fewest
-    assert sum(out.cell(2, d) == O for d in DAYS) <= 10 - fewest, "이월 없는 사람보다 이월 받은 사람이 더 쉰다"
+    assert sum(out.cell(1, d) == O for d in DAYS) >= 12
+    assert all(sum(out.cell(n.id, d) == O for d in DAYS) >= 10 for n in ns[1:])
 
 
 @pytest.mark.parametrize("code,bad", [("NIGHT_REST", {"nights": 0}), ("SKILL_MIX", {"target": 6}),

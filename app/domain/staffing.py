@@ -2,14 +2,14 @@
 가용 인력에 맞는 듀티별 하루 인원(D/E/N) 추천.
 필요 인원이 인력보다 적으면 남는 근무일을 연차로 메우게 되고, 많으면 O를 못 쓴다. 공급(근무 가능 일수)에 맞춘다
 - 공급 = 교대 간호사별 (소속 일수 - O 목표 - 연차·교육 칸) 합. 수간호사·차지(평일 D 고정)·간호조무사·휴직자는 뺀다
-- 하루 인원 T = 공급 // 일수 (내림: 매일 최소 인원은 반드시 채우고, 나머지는 생성기가 D에 나눠 둔다)
+- 하루 인원 T = 공급 // 일수. 추천은 병동 설정을 검토하는 데 쓰며 자동 생성에는 지정 정원을 적용한다.
 - 나누기는 D ≥ E ≥ N. N이 가장 힘든 근무라 가장 적게 두고, 야간 가능 인원·월 야간 상한을 넘지 않게 자른다
 """
 from datetime import date
 from math import ceil
 
 from app.domain.model import NIGHT_ONLY_MAX_NIGHTS, Duty, DutyRole, NurseInfo, NurseStatus, Roster, StaffType
-from app.domain.validator import off_target
+from app.domain.validator import coverage, off_target
 
 
 def recommend(r: Roster) -> dict:
@@ -95,51 +95,17 @@ def night_shortage(r: Roster) -> dict | None:
     return None
 
 
-def targets(r: Roster) -> dict:
-    """
-    날짜별 D/E/N 적정 인원. 기본은 필요 인원이고, 인력이 남으면(O 목표를 지키고도 근무일이 남으면) 하루에 더 넣을
-    인원을 남는 근무일 ÷ 일수의 **올림**으로 정해 매일 같은 수로 고정한다 (11/23 미팅: "딱 고정").
-    그날 안에서는 필요 인원 비율대로 D/E에 나눈다. N은 남아도 올리지 않는다: 가장 힘든 근무이고, 야간 가능 인원에
-    딱 맞게 올리면 월 야간 상한을 넘는 사람이 생긴다 (데모 병동 N 5명 고정 시 2명 초과).
-    올림으로 모자라는 근무일은 O를 덜 줘서 채우고(off_cut), 덜 준 O는 확정 후 다음 달로 이월된다.
-    """
-    days = r.days()
-    base = {x: r.rules.required(x) for x in (Duty.D, Duty.E, Duty.N)}
-    minimum = {d: {x: r.required(x, d) for x in base} for d in days}
-    extra = max(0, recommend(r)["surplus"])
-    if not extra:
-        return minimum
-    units = ceil(extra / len(days))
-    day = base[Duty.D] + base[Duty.E]
-    if not day:  # D/E 필요 인원이 없으면 남는 인원을 어디에도 올리지 않는다
-        return minimum
-    share = {Duty.D: units * base[Duty.D] // day, Duty.N: 0}
-    share[Duty.E] = units - share[Duty.D]
-    # 나머지는 비율의 소수점이 큰 쪽으로 (같으면 D)
-    if share[Duty.E] and units * base[Duty.D] % day * 2 >= day:
-        share[Duty.D], share[Duty.E] = share[Duty.D] + 1, share[Duty.E] - 1
-    return {d: {x: need + (0 if x in r.daily_staffing.get(d, {}) else share[x])
-                for x, need in by_shift.items()} for d, by_shift in minimum.items()}
-
-
-def off_cut(r: Roster) -> tuple[int, int]:
-    """
-    적정 인원을 매일 같게(올림) 맞추느라 모자라는 근무일을 채우려고 교대 간호사 한 명당 덜 주는 O 개수 (최소, 최대).
-    모자란 근무일을 교대 간호사 수로 나눈 내림·올림이라 사람마다 많아야 1개 차이. 덜 준 O는 확정 후 다음 달 O 목표로
-    이월된다 (validator.unused_offs)
-    """
-    rec = recommend(r)
-    days = r.days()
-    base = sum(r.required(x, d) for d in days for x in (Duty.D, Duty.E, Duty.N))
-    extra = max(0, rec["surplus"])
-    if not extra or not base:
-        return 0, 0
-    short = sum(sum(v.values()) for v in targets(r).values()) - base - extra
-    shift = sum(1 for n in r.nurses if n.staff_type == StaffType.NURSE and n.status != NurseStatus.ON_LEAVE
-                and not n.weekday_only)
-    if short <= 0 or not shift:
-        return 0, 0
-    return short // shift, ceil(short / shift)
+def fixed_excess(r: Roster) -> list[dict]:
+    """생성 입력에 남은 고정 근무만으로 날짜별 정원을 넘는 칸을 찾는다."""
+    excess = []
+    for day in r.days():
+        actual = coverage(r, day)
+        for duty in (Duty.D, Duty.E, Duty.N):
+            count, required = actual.get(duty, 0), r.required(duty, day)
+            if count > required:
+                excess.append({"date": day.isoformat(), "dutyCode": duty, "assignedCount": count,
+                               "requiredCount": required})
+    return excess
 
 
 if __name__ == "__main__":
@@ -170,11 +136,4 @@ if __name__ == "__main__":
     assert shortage(roster(22)) is None and shortage(roster(18)) is None
     out = shortage(roster(17))
     assert out["shortDays"] == 20 and out["nursesNeeded"] == 1, out
-    # 적정 인원: 남는 80일 ÷ 30일 → 하루 3명 올림, D:E = 4:4라 1.5씩 → 반올림으로 D 2, E 1, N은 그대로 → 매일 6/5/4
-    r = roster(22)
-    assert set(map(lambda v: tuple(v.values()), targets(r).values())) == {(6, 5, 4)}
-    # 하루 3명 × 30일 = 90일인데 남는 건 80일 → 10일 모자람 → 22명이 O를 최대 1개 덜 쉰다
-    assert off_cut(r) == (0, 1)
-    assert off_cut(roster(18)) == (0, 0), "남는 게 없으면 O를 줄이지 않는다"
-    assert targets(roster(17)) == {d: {Duty.D: 4, Duty.E: 4, Duty.N: 4} for d in r.days()}, "모자라면 필요 인원 그대로"
     print("ok")

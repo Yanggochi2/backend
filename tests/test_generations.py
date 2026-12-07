@@ -179,28 +179,53 @@ def test_no_solution_partial_result_and_relaxation():
     err(ward_head()("GET", f"/wards/me/generations/{job['id']}"), 404, "JOB_NOT_FOUND")
 
 
-def test_surplus_fixes_daily_staffing_and_carries_cut_offs():
-    """인력이 남으면 날마다 같은 적정 인원(올림)으로 고정하고, 모자란 근무일만큼 덜 준 O는 확정 후 다음 달로 이월 (11/23)"""
+def test_staffing_quota_assigns_surplus_to_off_and_can_confirm():
     h = ward_head(2, 2, 1)
     add_nurses(h, 13)
     s = h.data("POST", "/wards/me/schedules", {"yearMonth": YM})
-    job = h.generation(f"/wards/me/schedules/{s['id']}/generations", {"maxSeconds": 15})
+    path = f"/wards/me/schedules/{s['id']}"
+    special = NEXT.replace(day=12).isoformat()
+    h.data("PUT", path + f"/daily-staffing/{special}", {"baseVersion": s["version"], "minimum": {"D": 1, "E": 0}})
+    job = h.generation(path + "/generations", {"maxSeconds": 15})
     assert job["status"] == "SUCCEEDED"
-    cov = h.data("GET", f"/wards/me/schedules/{s['id']}/coverage")
-    for duty in "DEN":
-        rows = [c for c in cov if c["dutyCode"] == duty]
-        assert len({c["requiredCount"] for c in rows}) == 1, f"{duty} 적정 인원은 날마다 같다"
-        assert all(c["requiredCount"] >= c["minimumCount"] for c in rows)
-    assert {c["dutyCode"] for c in cov if c["requiredCount"] > c["minimumCount"]} <= {"D", "E"}, "N은 올리지 않는다"
-    assert all(c["actualCount"] == c["requiredCount"] for c in cov), [c for c in cov if c["status"] != "MET"][:3]
-    s = h.data("GET", f"/wards/me/schedules/{s['id']}")
-    shift = {n["id"] for n in s["nurses"] if n["role"] != "HEAD_NURSE"}
-    left = {x["nurseId"]: x["offTarget"] - x["O"] for x in s["statistics"] if x["nurseId"] in shift}
-    assert max(left.values()) - min(left.values()) <= 1 and min(left.values()) >= 0, "덜 주는 O는 사람마다 1개 차이까지"
-    confirm_schedule(h, s)
-    after = (NEXT + timedelta(days=32)).strftime("%Y-%m")
-    nxt = h.data("POST", "/wards/me/schedules", {"yearMonth": after}, status=201)
-    assert {x["nurseId"]: x["offCarry"] for x in nxt["statistics"] if x["nurseId"] in shift} == left
+    s = h.data("GET", path)
+    for c in s["coverage"]:
+        quota = ({"D": 1, "E": 0, "N": 1} if c["date"] == special else {"D": 2, "E": 2, "N": 1})[c["dutyCode"]]
+        assert c["requiredCount"] == c["minimumCount"] == c["actualCount"] == quota
+    assert sum(c["dutyCode"] == "O" for c in s["cells"] if c["date"] == special) == 12
+    assert confirm_schedule(h, s)["status"] == "CONFIRMED"
+
+
+def test_fixed_over_quota_blocks_generation_and_confirmation():
+    h = ward_head(1, 1, 0)
+    ids = add_nurses(h, 2)
+    s = h.data("POST", "/wards/me/schedules", {"yearMonth": YM})
+    path = f"/wards/me/schedules/{s['id']}"
+    day = NEXT.isoformat()
+    fixed = [{"nurseId": n, "date": day} for n in ids]
+    edited = h.data("PATCH", path + "/cells", {"baseVersion": s["version"],
+                                              "changes": [{**cell, "dutyCode": "E"} for cell in fixed]})
+    expected = [{"date": day, "dutyCode": "E", "assignedCount": 2, "requiredCount": 1}]
+    preview = h.data("POST", path + "/generation-preflight", {"fixedCells": fixed})
+    assert preview["fixedStaffingExcess"] == expected
+    warning = err(h("POST", path + "/generations", {"fixedCells": fixed, "allowShortage": True}), 422, "FIXED_STAFFING_EXCESS")
+    assert warning["details"]["fixedStaffingExcess"] == expected
+    assert h.data("GET", path)["version"] == edited["version"]
+    failure = err(h("POST", path + "/confirm", {"baseVersion": edited["version"]}), 409, "HARD_VIOLATIONS_EXIST")
+    assert "COVERAGE_EXCESS" in str(failure["details"])
+
+
+def test_partial_result_respects_ward_quota_changed_after_generation():
+    h = ward_head(1, 0, 1)
+    s = h.data("POST", "/wards/me/schedules", {"yearMonth": YM})
+    path = f"/wards/me/schedules/{s['id']}"
+    job = h.generation(path + "/generations", {"maxSeconds": 4, "allowShortage": True})
+    assert job["status"] == "NO_SOLUTION" and job["partialResultAvailable"]
+    rule = next(r for r in h.data("GET", "/wards/me/rules") if r["code"] == "COVERAGE")
+    h.data("PATCH", f"/wards/me/rules/{rule['id']}", {"parameters": {"D": 0, "E": 0, "N": 1}})
+    apply = f"/wards/me/generations/{job['id']}/partial-result/apply"
+    err(h("POST", apply, {"baseVersion": s["version"]}), 409, "VERSION_CONFLICT")
+    assert all(c["dutyCode"] is None for c in h.data("GET", path)["cells"])
 
 
 def test_running_job_is_visible_and_blocks_edits_until_stopped(monkeypatch):
