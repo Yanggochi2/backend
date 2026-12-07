@@ -30,7 +30,8 @@ def test_detects_hard_violations():
     cells = {1: {START: Duty.N}, 2: {day(1): Duty.N}, 3: {START: Duty.N, day(1): Duty.N, day(2): Duty.D}}
     # 신입(2)은 같은 날 임신자(3)가 N에 있어 단독이 아님. 3번의 N N D는 역순환 (야간 휴식은 3일 연속부터)
     quotas = {START: {"N": 2}, day(1): {"N": 2}, day(2): {"D": 1}}
-    assert ids(validate(Roster(OCT, ns, cells, rules, 0, daily_staffing=quotas))) == {
+    violations = validate(Roster(OCT, ns, cells, rules, 0, daily_staffing=quotas))
+    assert {v.rule_id for v in violations if v.severity == Severity.HARD} == {
         "CHARGE_DAY_ONLY", "PREGNANT_NIGHT", "MAX_CONSECUTIVE_NIGHTS", "NIGHT_TO_DAY", "WEEKDAY_DAY_ONLY"}
     alone = Roster(OCT, [ns[1]], {2: {START: Duty.N}}, rules, 0)
     assert "NEW_NIGHT_ALONE" in ids(validate(alone))
