@@ -29,6 +29,7 @@ WEIGHTS = {"NIGHT_GAP": SOFTENED_WEIGHT, "WISH_OFF_IGNORED": 40, "MAX_MONTHLY_NI
 SKILL_OUT_WEIGHT = 100  # 근무 평균 숙련도가 허용 범위를 벗어난 정도
 FAIRNESS_WEIGHT = 10
 NIGHT_FAIRNESS_WEIGHT = 200
+NIGHT_SHARE_WEIGHT = 100  # 사람별 나이트 몫(±1)에서 1개 벗어날 때마다
 # 날짜별 적정 인원(staffing.targets)에서 1명 벗어날 때마다. 1단계(SOFTENED_WEIGHT 이상)에서 맞춘다
 TARGET_WEIGHT = 1_000
 OFF_EXACT_WEIGHT = 30  # 허용 편차 안에서도 목표에 가깝게
@@ -469,6 +470,35 @@ class _Model:
             # 인원·휴식 제약의 1차 배치를 찾은 뒤 야간 불균형을 우선 줄인다.
             weight = NIGHT_FAIRNESS_WEIGHT if kind == Duty.N else 100 if kind == Duty.E else FAIRNESS_WEIGHT
             self.cost.append((weight, hi - lo))
+        self._night_share()
+
+    def _night_share(self):
+        """나이트를 사람마다 '나이트를 할 수 있는 날'에 비례한 몫 ±1 안으로 (12/1 시연: 10개 받는 사람과 거의 0개인 사람).
+        hi-lo만 줄이면 오프를 몰아 쓴 한 사람이 최솟값을 붙잡아 나머지끼리 고르게 맞출 이유가 사라진다.
+        몫 = (그 달 필요 N 합 − 나이트 전담 몫) × 내 가능 일수 ÷ 모두의 가능 일수. 중간에 들어온 사람도 가능 일수만큼"""
+        r, days = self.r, self.days
+        able = [n for n in r.nurses if n.staff_type == StaffType.NURSE and not n.weekday_only
+                and n.status not in (NurseStatus.ON_LEAVE, NurseStatus.PREGNANT)
+                and n.duty_role not in (DutyRole.NIGHT_ONLY, DutyRole.CHARGE)]
+        if len(able) < 2 or not any(r.required(Duty.N, d) for d in days):
+            return
+
+        def avail(n):
+            return sum(1 for d in days if n.affiliated(d)
+                       and (Duty.N in self.free.get((n.id, d), {}) or self.const(n, d) == Duty.N))
+
+        night_only = [n for n in r.nurses if n.duty_role == DutyRole.NIGHT_ONLY and n.status != NurseStatus.ON_LEAVE]
+        reserved = sum(min(avail(n), sum(n.affiliated(d) for d in days) - off_target(r, n)) for n in night_only)
+        total = max(0, sum(r.required(Duty.N, d) for d in days) - reserved)  # 날짜별 최소 인원 반영 (#120)
+        room = {n.id: avail(n) for n in able}
+        whole = sum(room.values())
+        if not whole:
+            return
+        for n in able:
+            share = total * room[n.id] / whole
+            c = self.count(n, days, Duty.N)
+            self.at_least(c, int(share), NIGHT_SHARE_WEIGHT)
+            self.at_most(c, -int(-share // 1), NIGHT_SHARE_WEIGHT, len(days))
 
     def hint(self, cells: Cells):
         self.m.ClearHints()
