@@ -1,5 +1,6 @@
 """API-GEN-01~05 자동 생성"""
 import uuid
+from calendar import monthrange
 from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
 from threading import Event
@@ -81,6 +82,36 @@ def test_daily_minimum_applies_only_to_selected_date_and_can_reset():
     reset = h.data("PUT", path, {"baseVersion": saved["version"], "minimum": {}})
     assert reset["dailyStaffing"] == {}
     assert all(r["minimumCount"] == 0 for r in reset["coverage"] if r["dutyCode"] == "E")
+
+
+def test_night_capacity_preflight_checks_monthly_limits_and_locked_leave(monkeypatch):
+    h = ward_head(1, 1, 2)
+    eligible = add_nurses(h, 4)
+    add_nurses(h, 4, prefix="야간제외", status="PREGNANT")
+    s = h.data("POST", "/wards/me/schedules", {"yearMonth": YM})
+    length = monthrange(NEXT.year, NEXT.month)[1]
+    path = f"/wards/me/schedules/{s['id']}"
+    preview = h.data("POST", path + "/generation-preflight", {})
+    assert preview["dailyShortages"] == []
+    assert preview["nightShortage"] == {"requiredNights": 2 * length, "availableNights": 24, "missingNights": 2 * length - 24}
+
+    # 연차로 후보 일이 2일만 남은 사람은 월 상한 6회까지 배정할 수 없다.
+    h.data("PATCH", path + "/cells", {"baseVersion": s["version"], "changes": [
+        {"nurseId": eligible[0], "date": NEXT.replace(day=day).isoformat(), "dutyCode": "AL"}
+        for day in range(1, length - 1)
+    ]})
+    preview = h.data("POST", path + "/generation-preflight", {})
+    warning = err(h("POST", path + "/generations", {}), 422, "STAFFING_SHORTAGE")["details"]
+    assert warning["dailyShortages"] == [] and "nursesNeeded" not in warning
+    assert warning["nightShortage"] == preview["nightShortage"] == {
+        "requiredNights": 2 * length, "availableNights": 20, "missingNights": 2 * length - 20,
+    }
+    rule = next(r for r in h.data("GET", "/wards/me/rules") if r["code"] == "MAX_MONTHLY_NIGHTS")
+    h.data("PATCH", f"/wards/me/rules/{rule['id']}", {"enabled": False})
+    assert h.data("POST", path + "/generation-preflight", {})["nightShortage"] is None
+    h.data("PATCH", f"/wards/me/rules/{rule['id']}", {"enabled": True})
+    monkeypatch.setattr(generations, "run", lambda _: None)
+    assert h.data("POST", path + "/generations", {"allowShortage": True}, status=202)["status"] == "QUEUED"
 
 
 def test_head_can_confirm_exact_staffing_warnings_without_changing_coverage_rule():

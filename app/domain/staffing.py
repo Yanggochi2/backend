@@ -5,9 +5,10 @@
 - 하루 인원 T = 공급 // 일수 (내림: 매일 최소 인원은 반드시 채우고, 나머지는 생성기가 D에 나눠 둔다)
 - 나누기는 D ≥ E ≥ N. N이 가장 힘든 근무라 가장 적게 두고, 야간 가능 인원·월 야간 상한을 넘지 않게 자른다
 """
+from datetime import date
 from math import ceil
 
-from app.domain.model import NIGHT_ONLY_MAX_NIGHTS, Duty, DutyRole, NurseStatus, Roster, StaffType
+from app.domain.model import NIGHT_ONLY_MAX_NIGHTS, Duty, DutyRole, NurseInfo, NurseStatus, Roster, StaffType
 from app.domain.validator import off_target
 
 
@@ -60,6 +61,38 @@ def shortage(r: Roster) -> dict | None:
         return None
     short = -rec["surplus"]
     return {**rec, "shortDays": short, "nursesNeeded": ceil(short / max(1, len(r.days()) - r.off_target))}
+
+
+def night_opportunities(r: Roster, nurse: NurseInfo, days: list[date]) -> int:
+    """소속 기간 안에서 고정 근무와 충돌하지 않는 야간 후보 일수."""
+    if (nurse.staff_type != StaffType.NURSE or nurse.weekday_only
+            or nurse.status in (NurseStatus.ON_LEAVE, NurseStatus.PREGNANT)):
+        return 0
+    return sum(nurse.affiliated(day) and r.cell(nurse.id, day) in (None, Duty.N) for day in days)
+
+
+def night_shortage(r: Roster) -> dict | None:
+    """고정 근무와 월 상한을 기준으로 야간 배정 가능량의 상한을 구한다."""
+    if not r.rules.enabled("COVERAGE"):
+        return None
+    days = r.days()
+    required = sum(r.required(Duty.N, day) for day in days)
+    if not required:
+        return None
+    capped = r.rules.enabled("MAX_MONTHLY_NIGHTS")
+    ordinary_limit = r.rules.parameter("MAX_MONTHLY_NIGHTS", "max")
+    capacity = 0
+    for nurse in r.nurses:
+        possible = night_opportunities(r, nurse, days)
+        if not possible:
+            continue
+        limit = NIGHT_ONLY_MAX_NIGHTS if nurse.duty_role == DutyRole.NIGHT_ONLY else ordinary_limit
+        # 이미 고정된 N은 상한을 넘었어도 지킬 수밖에 있으므로 그 배정만큼은 포함한다.
+        fixed = sum(nurse.affiliated(day) and r.cell(nurse.id, day) == Duty.N for day in days)
+        capacity += min(possible, max(limit, fixed)) if capped else possible
+    if capacity < required:
+        return {"requiredNights": required, "availableNights": capacity, "missingNights": required - capacity}
+    return None
 
 
 def targets(r: Roster) -> dict:
@@ -125,12 +158,12 @@ if __name__ == "__main__":
     r = roster(22)
     r = r.with_cells({0: {date(2026, 11, d): Duty.AL for d in range(1, 21)}})
     assert recommend(r)["supply"] == 420
-    # 차지의 평일 D는 커버리지에 들어가므로 수요에서 뺀다 (2026-11 평일 21일)
+    # 여성 차지는 2026-11 평일 21일 중 추가 OFF 1일을 제외한 20일에 D를 선다.
     r = roster(22)
     r = Roster(r.month, r.nurses + [NurseInfo(99, "c", DutyRole.CHARGE, NurseStatus.ACTIVE, date(2025, 1, 1))],
                {}, r.rules, 10)
     out = recommend(r)
-    assert out["supply"] == 440 and out["demand"] == 12 * 30 - 21, out
+    assert out["supply"] == 440 and out["demand"] == 12 * 30 - 20, out
     # 임신 간호사만 있으면 N 0
     assert recommend(roster(6, status=NurseStatus.PREGNANT))["recommended"]["N"] == 0
     # 수요 12×30=360일. 18명×20일=360이면 딱 맞아 통과, 17명은 340일이라 20일 부족 → 1명 더 필요
