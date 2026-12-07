@@ -99,6 +99,7 @@ def edit_cells(db: Session, user_id: uuid.UUID, schedule_id: uuid.UUID, base_ver
     r = roster(db, s)
     vs = check(db, s, r)
     return {"version": s.version, "changedCells": changed, "coverage": _coverage(r), "violations": vs,
+            "excessOffGroups": validator.excess_off_groups(r),
             "readiness": _readiness(db, s, vs)}
 
 
@@ -114,6 +115,7 @@ def force_offs(db: Session, user_id: uuid.UUID, schedule_id: uuid.UUID, base_ver
     r = roster(db, s)
     vs = check(db, s, r)
     return {"version": s.version, "changedCells": changed, "coverage": _coverage(r), "violations": vs,
+            "excessOffGroups": validator.excess_off_groups(r),
             "readiness": _readiness(db, s, vs)}
 
 
@@ -526,6 +528,7 @@ def view(db: Session, s: Schedule, m: Member, sort: str | None = None) -> dict:
                        for n in r.nurses],
             "cells": cells, "coverage": _coverage(r),
             "dailyStaffing": s.daily_staffing or {},
+            "excessOffGroups": validator.excess_off_groups(r) if can_edit else [],
             "statistics": [_stat(r, n.id, holidays) for n in r.nurses if m.is_head or n.id == m.nurse_id],
             "confirmedAt": iso(s.confirmed_at), "offTarget": r.off_target,
             "holidays": [d.isoformat() for d in sorted(holidays)],

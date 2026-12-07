@@ -2,6 +2,7 @@
 import json
 import logging
 import uuid
+from collections import Counter
 from datetime import date, timedelta
 from itertools import combinations
 
@@ -34,19 +35,19 @@ def _generation_inputs(r: Roster, fixed: list[tuple[uuid.UUID, date]]) -> Roster
                          for nurse_id, row in r.cells.items()})
 
 
-def _excess_offs(r: Roster) -> list[dict]:
+def _off_review(r: Roster) -> list[dict]:
     counts = {day: validator.coverage(r, day) for day in r.days()}
     if validator.coverage_matches(r, counts):
         return []
-    result = []
-    for nurse in r.nurses:
-        if nurse.status == NurseStatus.ON_LEAVE:
-            continue
-        offs = sorted((day for day, duty in r.cells.get(nurse.id, {}).items() if duty == Duty.O and nurse.affiliated(day)),
-                      key=lambda day: (nurse.weekday_only and day.weekday() < 5 and day not in r.holidays, day))
-        for day in offs[validator.off_target(r, nurse):]:
-            result.append({"nurseId": nurse.id, "name": nurse.name, "date": day.isoformat()})
-    return result
+    return validator.excess_off_groups(r)
+
+
+def _valid_conversion(r: Roster, selected: list[tuple[uuid.UUID, date]]) -> bool:
+    groups = {group["nurseId"]: group for group in _off_review(r)}
+    counts = Counter(nurse_id for nurse_id, _ in selected)
+    return (len(selected) == len(set(selected))
+            and all(nurse_id in groups and count <= groups[nurse_id]["excessCount"] for nurse_id, count in counts.items())
+            and all(day.isoformat() in groups[nurse_id]["dates"] for nurse_id, day in selected))
 
 
 def _daily_shortages(r: Roster) -> list[dict]:
@@ -90,7 +91,10 @@ def preflight(db: Session, user_id: uuid.UUID, schedule_id: uuid.UUID,
     m = members.require_head(db, user_id)
     s = schedules.find(db, m, schedule_id)
     r = _generation_inputs(schedules.roster(db, s), fixed)
-    return {"baseVersion": s.version, "excessOffs": _excess_offs(r), "dailyShortages": _daily_shortages(r),
+    groups = _off_review(r)
+    legacy = [{"nurseId": g["nurseId"], "name": g["name"], "date": day}
+              for g in groups for day in g["dates"][-g["excessCount"]:]]
+    return {"baseVersion": s.version, "excessOffGroups": groups, "excessOffs": legacy, "dailyShortages": _daily_shortages(r),
             "nightShortage": staffing.night_shortage(r), "fixedStaffingExcess": staffing.fixed_excess(r)}
 
 
@@ -114,8 +118,7 @@ def start(db: Session, user_id: uuid.UUID, schedule_id: uuid.UUID, fixed: list[t
             {"fixedStaffingExcess": excess},
         )
     if convert:
-        expected = {(x["nurseId"], date.fromisoformat(x["date"])) for x in _excess_offs(r)}
-        if base_version is None or set(convert) != expected or len(convert) != len(expected):
+        if base_version is None or not _valid_conversion(r, convert):
             raise unprocessable("OFF_CONVERSION_CHANGED", "연차로 전환할 OFF가 바뀌었습니다. 다시 확인해 주세요")
         schedules.apply_changes(db, s, [(n, d, Duty.AL) for n, d in convert])
         audit.log(db, m.ward_id, user_id, "EXCESS_OFF_CONVERTED", "SCHEDULE", s.id, None, f"{len(convert)} cells")

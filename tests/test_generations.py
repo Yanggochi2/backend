@@ -40,7 +40,7 @@ def test_fixed_cells_are_kept():
     assert next(c for c in cells if c["nurseId"] == a and c["date"] == d)["dutyCode"] == "ED"
 
 
-def test_preflight_conversion_requires_exact_consent_and_rolls_back_on_shortage(monkeypatch):
+def test_preflight_conversion_uses_only_selected_offs_and_rolls_back_on_shortage(monkeypatch):
     h = ward_head(1, 0, 0)
     nurse = add_nurses(h, 1)[0]
     s = h.data("POST", "/wards/me/schedules", {"yearMonth": YM})
@@ -53,9 +53,12 @@ def test_preflight_conversion_requires_exact_consent_and_rolls_back_on_shortage(
     plan = [{k: row[k] for k in ("nurseId", "date")} for row in preview["excessOffs"]]
     target = next(row["offTarget"] for row in s["statistics"] if row["nurseId"] == nurse)
     assert plan == refs[target:] and len(plan) > 1
+    assert preview["excessOffGroups"][0]["dates"] == [cell["date"] for cell in refs]
     assert preview["dailyShortages"]
-    body = {"baseVersion": edited["version"], "fixedCells": refs, "convertToAnnualLeave": plan}
-    err(h("POST", path + "/generations", {**body, "convertToAnnualLeave": plan[1:]}), 422, "OFF_CONVERSION_CHANGED")
+    picked = refs[:1]
+    body = {"baseVersion": edited["version"], "fixedCells": refs, "convertToAnnualLeave": picked}
+    err(h("POST", path + "/generations", {**body, "convertToAnnualLeave": picked * 2}), 422, "OFF_CONVERSION_CHANGED")
+    err(h("POST", path + "/generations", {**body, "convertToAnnualLeave": refs}), 422, "OFF_CONVERSION_CHANGED")
     err(h("POST", path + "/generations", body), 422, "STAFFING_SHORTAGE")
     unchanged = h.data("GET", path)
     assert unchanged["version"] == edited["version"]
@@ -64,10 +67,10 @@ def test_preflight_conversion_requires_exact_consent_and_rolls_back_on_shortage(
     h.data("POST", path + "/generations", {**body, "allowShortage": True}, status=202)
     saved = h.data("GET", path)
     assert [c["date"] for c in saved["cells"] if c["nurseId"] == nurse and c["dutyCode"] == "AL"] == [
-        x["date"] for x in plan
+        x["date"] for x in picked
     ]
     stats = next(row for row in saved["statistics"] if row["nurseId"] == nurse)
-    assert (stats["O"], stats["remainingOff"], stats["excessOff"]) == (target, 0, 0)
+    assert (stats["O"], stats["remainingOff"], stats["excessOff"]) == (len(refs) - 1, 0, len(plan) - 1)
 
 
 def test_daily_minimum_applies_only_to_selected_date_and_can_reset():
@@ -193,7 +196,23 @@ def test_staffing_quota_assigns_surplus_to_off_and_can_confirm():
         quota = ({"D": 1, "E": 0, "N": 1} if c["date"] == special else {"D": 2, "E": 2, "N": 1})[c["dutyCode"]]
         assert c["requiredCount"] == c["minimumCount"] == c["actualCount"] == quota
     assert sum(c["dutyCode"] == "O" for c in s["cells"] if c["date"] == special) == 12
-    assert confirm_schedule(h, s)["status"] == "CONFIRMED"
+    review = s["excessOffGroups"][0]
+    before = h.data("GET", path + "/staffing-recommendation")
+    assert before["surplusRecommended"]["N"] == before["current"]["N"]
+    assert before["surplusRecommended"]["D"] > before["current"]["D"]
+    assert before["surplusRecommended"]["E"] > before["current"]["E"]
+    added = sum(before["surplusRecommended"][duty] - before["current"][duty] for duty in "DE")
+    assert added * monthrange(NEXT.year, NEXT.month)[1] <= before["surplus"]
+    chosen = review["dates"][0]
+    h.data("PATCH", path + "/cells", {"baseVersion": s["version"], "changes": [
+        {"nurseId": review["nurseId"], "date": chosen, "dutyCode": "AL"},
+    ]})
+    updated = h.data("GET", path)
+    assert updated["coverage"] == s["coverage"]
+    assert sum(c["dutyCode"] == "AL" for c in updated["cells"]) == 1
+    assert all(chosen not in group["dates"] for group in updated["excessOffGroups"] if group["nurseId"] == review["nurseId"])
+    assert h.data("GET", path + "/staffing-recommendation")["surplus"] == before["surplus"] - 1
+    assert confirm_schedule(h, updated)["status"] == "CONFIRMED"
 
 
 def test_fixed_over_quota_blocks_generation_and_confirmation():
