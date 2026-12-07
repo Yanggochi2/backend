@@ -75,7 +75,8 @@
 - `supply`: 교대 간호사(차지·수간호사·간호조무사·휴직자 제외)의 한 달 근무 가능일 합 = 소속 일수 − O 목표 − AL/ED 칸
 - `demand`: 하루 필요 인원 × 일수 − 평일 D 고정 인원(차지 등)이 메우는 D
 - `shortDays` = `demand − supply`, `nursesNeeded` = `shortDays ÷ (일수 − O 목표)` 올림
-- 판단식은 `GET /wards/me/schedules/{id}/staffing-recommendation`과 같다. 생성 전에 미리 보여 줄 때 이 API를 쓴다.
+- 월 전체 근무일 부족 계산은 `GET /wards/me/schedules/{id}/staffing-recommendation`과 같다.
+- 월 야간 수요를 채우기 어려우면 생성 오류의 `details.nightShortage`와 `POST /wards/me/schedules/{id}/generation-preflight`의 `nightShortage`에 `requiredNights`, `availableNights`, `missingNights`가 들어간다. 소속 기간, 고정 근무, 활성화된 월 야간 상한을 반영해 계산한 최대 배정 가능량과 날짜별 최소 인원 합계를 비교한다. 월 전체 근무일이 충분해도 야간만 부족하면 경고할 수 있다.
 
 수간호사가 경고를 보고도 만들겠다고 하면 요청 본문에 `"allowShortage": true`를 넣어 다시 보낸다. 이때는 기존처럼
 가장 나은 결과를 만들며, 모자란 날은 하단 인원 행에 미달로 남는다. 규칙 완화 재실행(`/relaxations`)은 확인 없이 진행한다.

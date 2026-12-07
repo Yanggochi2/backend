@@ -2,7 +2,9 @@
 from dataclasses import replace
 from datetime import date, timedelta
 
-from app.domain.generator import generate
+from ortools.sat.python import cp_model
+
+from app.domain.generator import _Model, generate
 from app.domain.model import Duty, DutyRole, NurseInfo, NurseStatus, Preset, Roster, Rules, RuleSetting, Severity
 from app.domain.validator import validate
 
@@ -35,6 +37,21 @@ def hard(vs):
 
 def seq(out, nurse_id):
     return [out.cell(nurse_id, d) for d in DAYS]
+
+
+def test_night_fairness_weights_midmonth_and_fixed_leave_by_opportunities():
+    ns = [nurse(1), replace(nurse(2), affiliation_start=DAYS[15]), nurse(3), nurse(4, DutyRole.NIGHT_ONLY)]
+    fixed = {3: {day: Duty.AL for day in DAYS[:15]}}
+    r = Roster(NOV, ns, fixed, rules(0, 0, 1), 0)
+    model = _Model(r)
+    model._night_fairness()
+    regular = [model.count(n, DAYS, Duty.N) for n in ns[:3]]
+    model.m.Add(sum(regular) == 12)
+    model.m.Add(model.count(ns[3], DAYS, Duty.N) == 8)
+    model.m.Minimize(sum(weight * cost for weight, cost in model.cost))
+    solver = cp_model.CpSolver()
+    assert solver.Solve(model.m) == cp_model.OPTIMAL
+    assert [solver.Value(count) for count in regular] == [6, 3, 3]
 
 
 def test_small_ward_keeps_every_hard_rule():

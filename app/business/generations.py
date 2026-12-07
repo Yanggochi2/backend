@@ -87,7 +87,8 @@ def preflight(db: Session, user_id: uuid.UUID, schedule_id: uuid.UUID,
     m = members.require_head(db, user_id)
     s = schedules.find(db, m, schedule_id)
     r = _generation_inputs(schedules.roster(db, s), fixed)
-    return {"baseVersion": s.version, "excessOffs": _excess_offs(r), "dailyShortages": _daily_shortages(r)}
+    return {"baseVersion": s.version, "excessOffs": _excess_offs(r), "dailyShortages": _daily_shortages(r),
+            "nightShortage": staffing.night_shortage(r)}
 
 
 def start(db: Session, user_id: uuid.UUID, schedule_id: uuid.UUID, fixed: list[tuple[uuid.UUID, date]],
@@ -109,11 +110,15 @@ def start(db: Session, user_id: uuid.UUID, schedule_id: uuid.UUID, fixed: list[t
         audit.log(db, m.ward_id, user_id, "EXCESS_OFF_CONVERTED", "SCHEDULE", s.id, None, f"{len(convert)} cells")
         r = _generation_inputs(schedules.roster(db, s), fixed)
     if not allow_shortage and r.rules.enabled("COVERAGE"):
-        short, daily = staffing.shortage(r), _daily_shortages(r)
-        if short or daily:
-            message = (f"간호사 약 {short['nursesNeeded']}명이 더 필요합니다" if short and not daily
-                       else "현재 인원과 고정 근무로 최소 인원을 채울 수 없는 날이 있습니다")
-            raise unprocessable("STAFFING_SHORTAGE", message, {**(short or {}), "dailyShortages": daily})
+        short, daily, night = staffing.shortage(r), _daily_shortages(r), staffing.night_shortage(r)
+        if short or daily or night:
+            message = "현재 인원과 고정 근무로 최소 인원을 채울 수 없는 날이 있습니다"
+            if short and not daily:
+                message = f"간호사 약 {short['nursesNeeded']}명이 더 필요합니다"
+            elif night and not daily:
+                message = "현재 야간 배정 가능량이 한 달 최소 필요량보다 적습니다"
+            raise unprocessable("STAFFING_SHORTAGE", message,
+                                {**(short or {}), "dailyShortages": daily, "nightShortage": night})
     # PostgreSQL의 행 잠금과 함께 SQLite에서도 한 요청만 상태를 전환할 수 있게 한다.
     updated = db.execute(update(Schedule).where(Schedule.id == s.id, Schedule.status == ScheduleStatus.DRAFT,
                                                Schedule.version == s.version).values(status=ScheduleStatus.GENERATING))
