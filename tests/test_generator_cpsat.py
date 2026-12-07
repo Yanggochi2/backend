@@ -4,6 +4,7 @@ from datetime import date, timedelta
 
 from ortools.sat.python import cp_model
 
+from app.domain import greedy, staffing
 from app.domain.generator import _Model, generate
 from app.domain.model import Duty, DutyRole, NurseInfo, NurseStatus, Preset, Roster, Rules, RuleSetting, Severity
 from app.domain.validator import validate
@@ -54,6 +55,39 @@ def test_night_fairness_weights_midmonth_and_fixed_leave_by_opportunities():
     solver = cp_model.CpSolver()
     assert solver.Solve(model.m) == cp_model.OPTIMAL
     assert [solver.Value(count) for count in regular] == [6, 3, 3]
+
+
+def test_evening_fairness_weights_midmonth_and_fixed_leave_by_opportunities():
+    ns = [nurse(1), replace(nurse(2), affiliation_start=DAYS[15]), nurse(3)]
+    r = Roster(NOV, ns, {3: {d: Duty.AL for d in DAYS[:15]}}, rules(0, 1, 0), 0)
+    model = _Model(r)
+    model._add_shift_share(Duty.E, 12)
+    counts = [model.count(n, DAYS, Duty.E) for n in ns]
+    model.m.Add(sum(counts) == 12)
+    model.m.Minimize(sum(weight * cost for weight, cost in model.cost))
+    solver = cp_model.CpSolver()
+    assert solver.Solve(model.m) == cp_model.OPTIMAL
+    assert [solver.Value(count) for count in counts] == [6, 3, 3]
+
+
+def test_dedicated_night_cap_applies_when_ordinary_cap_is_disabled():
+    n = nurse(1, DutyRole.NIGHT_ONLY)
+    r = Roster(NOV, [n], {}, rules(0, 0, 1, MAX_MONTHLY_NIGHTS=None), 0)
+    model = _Model(r, soften_hard=True)
+    model._nurse_soft(n)
+    model.m.Add(model.count(n, DAYS, Duty.N) >= 16)
+    assert cp_model.CpSolver().Solve(model.m) == cp_model.INFEASIBLE
+    assert list(greedy.generate(r)[1].values()).count(Duty.N) <= 15
+    assert staffing.night_shortage(r)["availableNights"] == 15
+
+
+def test_pregnancy_protection_remains_hard_in_cpsat_fallback():
+    n = nurse(1, status=NurseStatus.PREGNANT)
+    r = Roster(NOV, [n], {}, rules(0, 0, 1), 0)
+    model = _Model(r, soften_hard=True)
+    model._nurse_hard(n)
+    model.m.Add(model.lit(n, DAYS[0], Duty.N) == 1)
+    assert cp_model.CpSolver().Solve(model.m) == cp_model.INFEASIBLE
 
 
 def test_small_ward_keeps_every_hard_rule():

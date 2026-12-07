@@ -6,7 +6,7 @@ GEN-01 대체 생성기 (CP-SAT이 시간 안에 해를 못 찾을 때). 날짜 
 """
 from datetime import date, timedelta
 
-from app.domain.model import Cells, Duty, DutyRole, NurseInfo, NurseStatus, Roster, StaffType
+from app.domain.model import NIGHT_ONLY_MAX_NIGHTS, Cells, Duty, DutyRole, NurseInfo, NurseStatus, Roster, StaffType
 from app.domain.rule_engine import can_assign
 from app.domain.validator import coverage, off_target
 
@@ -28,16 +28,22 @@ def generate(r: Roster) -> Cells:
             weekday = sorted((n for n in r.nurses if n.staff_type == StaffType.NURSE and n.affiliated(d)
                               and n.weekday_only and n.status != NurseStatus.ON_LEAVE and d not in cells[n.id]),
                              key=lambda n: worked[n.id] - work_goal[n.id])
-            for n in weekday[:max(0, remaining_day)]:
+            for n in weekday:
+                if remaining_day <= 0:
+                    break
+                if not can_assign(cur, n, Duty.D, d):
+                    continue
                 cells[n.id][d] = Duty.D
                 worked[n.id] += 1
+                remaining_day -= 1
         for duty in (Duty.N, Duty.E, Duty.D):
             need = r.required(duty, d) - coverage(cur, d).get(duty, 0)
             if need <= 0:
                 continue
             candidates = [n for n in r.nurses
                           if n.staff_type == StaffType.NURSE and n.affiliated(d)
-                          and not n.weekday_only and n.status != NurseStatus.ON_LEAVE and cells[n.id].get(d) is None]
+                          and not n.weekday_only and n.status != NurseStatus.ON_LEAVE and cells[n.id].get(d) is None
+                          and (duty != Duty.N or n.duty_role != DutyRole.NIGHT_ONLY or nights[n.id] < NIGHT_ONLY_MAX_NIGHTS)]
             candidates.sort(key=lambda n: (
                 # 야간 기회를 고르게 배분하려고 누적 야간 횟수(2회 단위)를 먼저 비교한다.
                 nights[n.id] // 2 if duty == Duty.N else 0,

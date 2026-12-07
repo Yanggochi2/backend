@@ -3,10 +3,13 @@ from dataclasses import replace
 from datetime import date, timedelta
 
 import pytest
+from ortools.sat.python import cp_model
 
-from app.domain.generator import generate
+from app.domain import greedy
+from app.domain.generator import _Model, generate
 from app.domain.model import Duty, DutyRole, Gender, NurseInfo, NurseStatus, Preset, Role, Roster, Rules, Severity
 from app.domain.rule_catalog import parameters
+from app.domain.rule_engine import can_assign
 from app.domain.validator import off_target, skill_mix, unused_offs, validate
 
 NOV = date(2026, 11, 1)  # 일요일 시작, 주말 9일
@@ -37,14 +40,70 @@ def test_validator_detects_ping_pong_and_three_night_rest():
              3: dict(zip(DAYS, [N, N, N, D]))}          # 야간 3일 다음 날 근무
     by = {(v.rule_id, v.nurse_id) for v in validate(Roster(NOV, ns, cells, rules(0, 0, 1), 0))}
     assert {("PING_PONG", 1), ("PING_PONG", 2), ("NIGHT_REST", 3)} <= by
-    # 야간 3일 뒤 OFF 1일이면 충분하다 (11/30: 2일 → 1일)
+    # 기존 하드 규칙 NIGHT_REST는 하루를 보며, 추가 회복 기준은 별도의 경고다.
     one_off = {3: dict(zip(DAYS, [N, N, N, O, D, D]))}
     assert "NIGHT_REST" not in ids(validate(Roster(NOV, ns, one_off, rules(0, 0, 1), 0)))
-    # 2일 야간 다음 날 근무는 기본(3일)에서는 허용, nights=2로 바꾸면 위반
+    # 기존 NIGHT_REST 설정을 2일로 바꾸면 이 패턴도 하드 위반이 된다.
     two = {3: dict(zip(DAYS, [N, N, D, D]))}
     assert "NIGHT_REST" not in ids(validate(Roster(NOV, ns, two, rules(0, 0, 1), 0)))
     strict = rules(0, 0, 1, NIGHT_REST={"parameters": {"nights": 2}})
     assert "NIGHT_REST" in ids(validate(Roster(NOV, ns, two, strict, 0)))
+
+
+@pytest.mark.parametrize("return_duty", [D, E, N, Duty.ED])
+def test_warns_after_only_one_rest_day_following_two_nights(return_duty):
+    history = {LAST - timedelta(days=1): N, LAST: N}
+    fixed = {DAYS[0]: Duty.AL, DAYS[1]: return_duty}
+    r = Roster(NOV, [nurse(1)], {1: fixed}, rules(0, 0, 0), 0, before={1: history})
+    warnings = [v for v in validate(r) if v.rule_id == "NIGHT_RECOVERY"]
+    assert [(v.date, v.severity) for v in warnings] == [(DAYS[1], Severity.SOFT)]
+
+
+@pytest.mark.parametrize("soften_hard", [False, True])
+def test_cp_sat_preserves_two_recovery_days_at_month_boundary(soften_hard):
+    n = nurse(1)
+    history = {LAST - timedelta(days=1): N, LAST: N}
+    r = Roster(NOV, [n], {1: {DAYS[0]: O}}, rules(), 0, before={1: history})
+    model = _Model(r, soften_hard)
+    model._nurse_hard(n)
+    model.m.Add(model.lit(n, DAYS[1], O) == 0)
+    assert cp_model.CpSolver().Solve(model.m) == cp_model.INFEASIBLE
+
+
+def test_existing_fixed_return_keeps_rest_possible_and_warns():
+    n = nurse(1)
+    history = {LAST - timedelta(days=1): N, LAST: N}
+    r = Roster(NOV, [n], {1: {DAYS[1]: Duty.ED}}, rules(), 0, before={1: history})
+    model = _Model(r)
+    model._nurse_hard(n)
+    model.m.Add(model.lit(n, DAYS[0], O) == 1)
+    solver = cp_model.CpSolver()
+    assert solver.Solve(model.m) == cp_model.OPTIMAL
+    out = r.with_cells(model.cells(solver))
+    assert out.cell(n.id, DAYS[1]) == Duty.ED
+    assert "NIGHT_RECOVERY" in ids(validate(out))
+
+
+def test_greedy_recovers_after_two_nights_and_respects_future_fixed_education():
+    n = nurse(1)
+    history = {LAST - timedelta(days=1): N, LAST: N}
+    r = Roster(NOV, [n], {1: {DAYS[0]: O}}, rules(1, 0, 0), 0, before={1: history})
+    assert greedy.generate(r)[1][DAYS[1]] == O
+    upcoming = Roster(NOV, [n], {1: {DAYS[2]: Duty.ED}}, rules(), 0, before={1: {LAST: N}})
+    assert not can_assign(upcoming, n, N, DAYS[0])
+
+
+def test_locked_rest_still_prevents_a_fourth_night_with_a_higher_consecutive_limit():
+    n = nurse(1)
+    history = {LAST - timedelta(days=i): N for i in range(3)}
+    r = Roster(NOV, [n], {}, rules(0, 0, 1, MAX_CONSECUTIVE_NIGHTS={"parameters": {"max": 4}}),
+               0, before={1: history})
+    assert greedy.generate(r)[1][DAYS[0]] == O
+    assert "NIGHT_REST" in ids(validate(r.with_cells({1: {DAYS[0]: N}})))
+    model = _Model(r, soften_hard=True)
+    model._nurse_hard(n)
+    model.m.Add(model.lit(n, DAYS[0], N) == 1)
+    assert cp_model.CpSolver().Solve(model.m) == cp_model.INFEASIBLE
 
 
 def test_night_then_single_rest_day_then_night_is_a_soft_warning():

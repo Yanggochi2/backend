@@ -15,6 +15,7 @@ from ortools.sat.python import cp_model
 from app.domain import greedy, staffing
 from app.domain.model import (NIGHT_ONLY_MAX_NIGHTS, SENIOR_ROLES, Cells, Duty, DutyRole, NurseStatus, Roster,
                               Severity, StaffType)
+from app.domain.rule_engine import REVERSE
 from app.domain.validator import SKILL_TOLERANCE, has_role, off_target
 
 SHIFTS = (Duty.D, Duty.E, Duty.N, Duty.O)
@@ -29,7 +30,7 @@ WEIGHTS = {"NIGHT_GAP": SOFTENED_WEIGHT, "WISH_OFF_IGNORED": 40, "MAX_MONTHLY_NI
 SKILL_OUT_WEIGHT = 100  # 근무 평균 숙련도가 허용 범위를 벗어난 정도
 FAIRNESS_WEIGHT = 10
 NIGHT_FAIRNESS_WEIGHT = 200
-NIGHT_SHARE_WEIGHT = 100  # 사람별 나이트 몫(±1)에서 1개 벗어날 때마다
+SHIFT_SHARE_WEIGHT = {Duty.E: 600, Duty.N: 800}
 OFF_EXACT_WEIGHT = 30  # 허용 편차 안에서도 목표에 가깝게
 # "되도록 그대로 둘" 칸(prefer)을 바꿀 때 칸당 감점. 소프트 규칙보다 크고 인원 부족(COVERAGE_WEIGHT)보다 작다
 KEEP_WEIGHT = 2_000
@@ -37,7 +38,7 @@ COMFORT_WEIGHT = 8  # 연속 근무 권장 상한(MAX_CONSECUTIVE_WORK - 1)을 �
 # 하드 규칙끼리(또는 고정 칸과) 부딪쳐 해가 없을 때, 하드 규칙을 이 감점으로 바꿔 다시 푼다.
 # 인원 부족(최대 COVERAGE_WEIGHT×3)·신입 단독 야간(NEW_ALONE_WEIGHT)보다 커서 여전히 하드 규칙을 먼저 지킨다
 HARD_PENALTY = 100_000
-REVERSE = ((Duty.E, Duty.D), (Duty.N, Duty.D), (Duty.N, Duty.E))  # 근무 사이 휴식이 11시간 미만
+PROTECTED_RULES = {"NIGHT_TO_DAY", "NIGHT_REST", "PREGNANT_NIGHT", "MAX_CONSECUTIVE_NIGHTS", "MAX_CONSECUTIVE_WORK"}
 LOOKBACK_DAYS = 7  # 지난달 말 근무를 이어서 볼 일수 (연속 근무 최대 5일 + 여유)
 WORK, REST = "WORK", "REST"
 SKIP = object()  # 꺼진 규칙
@@ -50,7 +51,7 @@ FOUND = (cp_model.OPTIMAL, cp_model.FEASIBLE)
 
 def generate(r: Roster, max_seconds: float | None = None, prefer: Cells | None = None) -> Cells:
     """
-    두 단계로 푼다. 1단계(시간의 30%)는 하드 규칙(큰 감점)만 줄여 위반 없는 해를 빨리 찾고,
+    두 단계로 푼다. 1단계(시간의 30%)는 큰 감점을 먼저 줄여 위반과 극단적인 편중이 적은 해를 찾고,
     2단계는 그 해를 시작점으로 소프트 규칙까지 최적화한다. 한 번에 풀면 소프트 감점에 묻혀 하드 위반이 늦게 사라진다.
     하드 규칙끼리(또는 고정 칸과) 부딪쳐 해가 없다고 나오면, 하드 규칙을 HARD_PENALTY 감점으로 바꿔 다시 푼다.
     그래야 부딪친 사람·날만 어긋나고 나머지 간호사의 OFF 개수 등은 그대로 맞는다.
@@ -94,8 +95,9 @@ def _solve(model: "_Model", start: Cells, deadline: float, total: float) -> Cell
     solver.parameters.random_seed = 0
     best = None
     for minimum, limit in ((SOFTENED_WEIGHT, total * 0.3), (0, None)):
-        objective = sum(w * e for w, e in model.cost if w >= minimum)
-        model.m.Minimize(objective)
+        priority_cost = sum(w * e for w, e in model.cost if w >= minimum)
+        # 교대에 한 숙련도만 몰린 초기 해는 나중에 바꾸기 어려워, 허용 범위를 벗어나는 팀은 먼저 줄인다.
+        model.m.Minimize(priority_cost + SKILL_OUT_WEIGHT * sum(model.skill_outliers))
         # 1단계가 일찍 끝나면 남은 시간을 모두 2단계에 쓴다
         remaining = deadline - time.monotonic()
         if remaining <= 0:
@@ -110,7 +112,7 @@ def _solve(model: "_Model", start: Cells, deadline: float, total: float) -> Cell
             model.hint(best)
             if minimum:
                 # 2단계가 1단계 결과(하드 규칙과 정원 미달)를 되돌리지 않게 묶는다
-                model.m.Add(objective <= round(solver.ObjectiveValue()))
+                model.m.Add(priority_cost <= solver.Value(priority_cost))
     return best
 
 
@@ -152,8 +154,11 @@ class _Model:
                                                    and r.cell(n.id, d) is None)) for n in r.nurses) > r.required(Duty.D, d)
             for d in self.days if d.weekday() < 5 and d not in r.holidays
         )
-        self.timeline = [self.days[0] - timedelta(days=k) for k in range(LOOKBACK_DAYS, 0, -1)] + self.days
+        lookback = max(LOOKBACK_DAYS, *(r.rules.parameter(code, key) for code, key in (
+            ("MAX_CONSECUTIVE_WORK", "max"), ("MAX_CONSECUTIVE_NIGHTS", "max"), ("NIGHT_REST", "nights"))))
+        self.timeline = [self.days[0] - timedelta(days=k) for k in range(lookback, 0, -1)] + self.days
         self.cost: list = []  # (가중치, 선형식)
+        self.skill_outliers: list = []
         self.free: dict = {}  # (간호사 id, 날짜) -> {Duty: BoolVar}
         for n in r.nurses:
             for d in self.days:
@@ -197,7 +202,7 @@ class _Model:
             w = None if mode == Severity.HARD else WEIGHTS[code]
         else:
             w = hard_weight if mode == Severity.HARD else SOFTENED_WEIGHT
-        return HARD_PENALTY if w is None and self.soften_hard else w
+        return HARD_PENALTY if w is None and self.soften_hard and code not in PROTECTED_RULES else w
 
     def forbid(self, lits, weight):
         """lits가 모두 참인 상황을 막는다(weight None) 또는 감점한다. 고정 칸만으로 정해진 경우는 건너뛴다"""
@@ -266,8 +271,16 @@ class _Model:
         k = rules.parameter("NIGHT_REST", "nights")
         for i in range(k - 1, len(t) - 1):
             nn = [self.lit(n, d, Duty.N) for d in t[i - k + 1:i + 1]]
-            for x in (Duty.D, Duty.E, Duty.ED):
-                self.forbid(nn + [self.lit(n, t[i + 1], x)], w)
+            self.forbid(nn + [self.lit(n, t[i + 1], WORK)], w)
+        if rules.enabled("NIGHT_RECOVERY"):
+            for i, (a, b, c) in enumerate(zip(t, t[1:], t[2:])):
+                nights = [self.lit(n, a, Duty.N), self.lit(n, b, Duty.N)]
+                self.forbid(nights + [self.lit(n, c, WORK), _neg(self.lit(n, c, Duty.N))], None)
+                if i + 3 < len(t):
+                    next_work = self.lit(n, t[i + 3], WORK)
+                    # 야간과 복귀일이 모두 고정이면 중간 휴무 배정을 막지 않는다. 회복 부족은 검증에서 경고한다.
+                    if not (all(x is True for x in nights) and next_work is True):
+                        self.forbid(nights + [self.lit(n, c, REST), next_work], None)
         # 나이트 사이 휴무가 하루뿐인 N·휴무·N (12/1 시연: N N N O N N N). 검증기는 SOFT 경고지만
         # 자동 생성은 1단계에서 하드 규칙과 함께 맞춘다 (WEIGHTS: SOFTENED_WEIGHT). 병동이 HARD로 바꾸면 제약이 된다
         w = self.weight("NIGHT_GAP")
@@ -324,11 +337,11 @@ class _Model:
         for d, x in r.wish_duties.get(n.id, {}).items():
             if (n.id, d) in self.free:
                 self.forbid([_neg(self.lit(n, d, x))], w)
-        w = self.weight("MAX_MONTHLY_NIGHTS")
-        if w is not SKIP:
-            limit = (NIGHT_ONLY_MAX_NIGHTS if n.duty_role == DutyRole.NIGHT_ONLY
-                     else self.rules.parameter("MAX_MONTHLY_NIGHTS", "max"))
-            self.at_most(self.count(n, days, Duty.N), limit, w, len(days))
+        if n.duty_role == DutyRole.NIGHT_ONLY:
+            fixed_nights = sum(r.cell(n.id, d) == Duty.N for d in days)
+            self.at_most(self.count(n, days, Duty.N), max(NIGHT_ONLY_MAX_NIGHTS, fixed_nights), None, len(days))
+        elif (w := self.weight("MAX_MONTHLY_NIGHTS")) is not SKIP:
+            self.at_most(self.count(n, days, Duty.N), self.rules.parameter("MAX_MONTHLY_NIGHTS", "max"), w, len(days))
         if n.weekday_only and n.status != NurseStatus.ON_LEAVE:
             # 수간호사·차지: 평일 D를 우선하되 D 정원을 넘는 인원은 OFF가 된다.
             rest = self.count(n, [d for d in days if n.affiliated(d)], Duty.O)
@@ -437,7 +450,7 @@ class _Model:
                     self.cost.append((w_skill, dev))
                     out = self.m.NewIntVar(0, 50 * len(on), "")
                     self.m.Add(out >= 10 * dev - int(10 * SKILL_TOLERANCE) * sum(self.lit(n, d, x) * 1 for n in shift))
-                    self.cost.append((SKILL_OUT_WEIGHT, out))
+                    self.skill_outliers.append(out)
             for code, roles in (("CHARGE_EVERY_SHIFT", {DutyRole.CHARGE}), ("SENIOR_EVERY_SHIFT", SENIOR_ROLES)):
                 if not needs[code]:
                     continue
@@ -479,34 +492,33 @@ class _Model:
             weight = NIGHT_FAIRNESS_WEIGHT if kind == Duty.N else 100 if kind == Duty.E else FAIRNESS_WEIGHT
             self.cost.append((weight, hi - lo))
         self._night_share()
+        self._add_shift_share(Duty.E, sum(self.r.required(Duty.E, d) for d in days))
 
     def _night_share(self):
-        """나이트를 사람마다 '나이트를 할 수 있는 날'에 비례한 몫 ±1 안으로 (12/1 시연: 10개 받는 사람과 거의 0개인 사람).
-        hi-lo만 줄이면 오프를 몰아 쓴 한 사람이 최솟값을 붙잡아 나머지끼리 고르게 맞출 이유가 사라진다.
-        몫 = (그 달 필요 N 합 − 나이트 전담 몫) × 내 가능 일수 ÷ 모두의 가능 일수. 중간에 들어온 사람도 가능 일수만큼"""
+        """야간 전담이 맡을 수 있는 몫을 먼저 빼고 교대 인력의 목표를 구한다."""
         r, days = self.r, self.days
-        able = [n for n in r.nurses if n.staff_type == StaffType.NURSE and not n.weekday_only
-                and n.status not in (NurseStatus.ON_LEAVE, NurseStatus.PREGNANT)
-                and n.duty_role not in (DutyRole.NIGHT_ONLY, DutyRole.CHARGE)]
-        if len(able) < 2 or not any(r.required(Duty.N, d) for d in days):
+        reserved = sum(min(staffing.night_opportunities(r, n, days), NIGHT_ONLY_MAX_NIGHTS,
+                           max(0, sum(n.affiliated(d) for d in days) - off_target(r, n)))
+                       for n in r.nurses if n.duty_role == DutyRole.NIGHT_ONLY)
+        self._add_shift_share(Duty.N, max(0, sum(r.required(Duty.N, d) for d in days) - reserved))
+
+    def _add_shift_share(self, duty: Duty, total: int):
+        """필요 근무 수를 소속 기간과 고정 근무를 고려한 배정 가능 일수에 비례해 나눈다."""
+        r, days = self.r, self.days
+        if not total:
             return
-
-        def avail(n):
-            return sum(1 for d in days if n.affiliated(d)
-                       and (Duty.N in self.free.get((n.id, d), {}) or self.const(n, d) == Duty.N))
-
-        night_only = [n for n in r.nurses if n.duty_role == DutyRole.NIGHT_ONLY and n.status != NurseStatus.ON_LEAVE]
-        reserved = sum(min(avail(n), sum(n.affiliated(d) for d in days) - off_target(r, n)) for n in night_only)
-        total = max(0, sum(r.required(Duty.N, d) for d in days) - reserved)  # 날짜별 최소 인원 반영 (#120)
-        room = {n.id: avail(n) for n in able}
+        able = [n for n in r.nurses if n.staff_type == StaffType.NURSE and not n.weekday_only
+                and n.status != NurseStatus.ON_LEAVE and n.duty_role not in (DutyRole.NIGHT_ONLY, DutyRole.CHARGE)]
+        room = {n.id: staffing.night_opportunities(r, n, days) if duty == Duty.N else
+                sum(n.affiliated(d) and r.cell(n.id, d) in (None, duty) for d in days) for n in able}
         whole = sum(room.values())
         if not whole:
             return
         for n in able:
-            share = total * room[n.id] / whole
-            c = self.count(n, days, Duty.N)
-            self.at_least(c, int(share), NIGHT_SHARE_WEIGHT)
-            self.at_most(c, -int(-share // 1), NIGHT_SHARE_WEIGHT, len(days))
+            low, remainder = divmod(total * room[n.id], whole)
+            count = self.count(n, days, duty)
+            self.at_least(count, low, SHIFT_SHARE_WEIGHT[duty])
+            self.at_most(count, low + bool(remainder), SHIFT_SHARE_WEIGHT[duty], len(days))
 
     def hint(self, cells: Cells):
         self.m.ClearHints()
