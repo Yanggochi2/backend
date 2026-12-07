@@ -69,6 +69,25 @@ def staffing_recommendation(db: Session, user_id: uuid.UUID, schedule_id: uuid.U
     return staffing.recommend(roster(db, find(db, m, schedule_id)))
 
 
+def set_daily_staffing(db: Session, user_id: uuid.UUID, schedule_id: uuid.UUID, day: date,
+                       base_version: int, minimum: dict[str, int], lock_token: str | None) -> dict:
+    m = members.require_head(db, user_id)
+    s = find(db, m, schedule_id)
+    editable(db, s, m, lock_token, base_version)
+    if day.strftime("%Y-%m") != s.year_month:
+        raise bad_request("VALIDATION_ERROR", "근무표 대상 월의 날짜가 아닙니다", "date")
+    values = dict(s.daily_staffing or {})
+    if minimum:
+        values[day.isoformat()] = minimum
+    else:
+        values.pop(day.isoformat(), None)
+    s.daily_staffing = values
+    touch(db, s)
+    audit.log(db, m.ward_id, user_id, "DAILY_STAFFING_CHANGED", "SCHEDULE", s.id, None,
+              {"date": day.isoformat(), "minimum": minimum})
+    return view(db, s, m)
+
+
 def edit_cells(db: Session, user_id: uuid.UUID, schedule_id: uuid.UUID, base_version: int,
                changes: list[tuple[uuid.UUID, date, Duty | None]], lock_token: str | None) -> dict:
     """SCH-02·03. 전체 성공 또는 전체 실패 (요청 트랜잭션)"""
@@ -153,12 +172,15 @@ def violations(db: Session, user_id: uuid.UUID, schedule_id: uuid.UUID, severity
     return page(vs[page_no * size:(page_no + 1) * size], page_no, size, len(vs))
 
 
-def confirm(db: Session, user_id: uuid.UUID, schedule_id: uuid.UUID, acknowledged: set[uuid.UUID]) -> dict:
-    """SCH-07. 대기 신청 0 · 하드 위반 0이면 확정. acknowledged는 하위 호환으로 받기만 한다"""
+def confirm(db: Session, user_id: uuid.UUID, schedule_id: uuid.UUID, acknowledged: set[uuid.UUID],
+            base_version: int | None = None, staffing_ack: set[uuid.UUID] | None = None) -> dict:
+    """현재 버전의 인원 미달 경고는 수간호사 확인을 받아 확정할 수 있다."""
     m = members.require_head(db, user_id)
     s = find(db, m, schedule_id)
     lock_row(db, s)
     _check_generating(db, s)
+    if base_version is not None and base_version != s.version:
+        raise conflict("VERSION_CONFLICT", "근무표가 변경됐습니다. 경고를 다시 확인해 주세요", {"currentVersion": s.version})
     if s.status != ScheduleStatus.DRAFT:
         raise conflict("INVALID_SCHEDULE_STATE", f"초안 상태에서만 확정할 수 있습니다. 현재: {s.status}")
     if _lock_active(s) and s.locked_by != user_id:
@@ -168,11 +190,15 @@ def confirm(db: Session, user_id: uuid.UUID, schedule_id: uuid.UUID, acknowledge
         raise conflict("PENDING_REQUESTS_EXIST", f"처리하지 않은 신청 {len(pending)}건이 있습니다", pending)
     r = roster(db, s, lock_previous=True)
     vs = check(db, s, r)
-    hard = [v for v in vs if v["severity"] == Severity.HARD]
+    staffing_ids = {v["id"] for v in vs if v["severity"] == Severity.HARD and v["ruleCode"] == "COVERAGE"}
+    if staffing_ack and (base_version is None or staffing_ack != staffing_ids):
+        raise conflict("WARNINGS_CHANGED", "인원 부족 경고가 바뀌었습니다. 확정 창을 다시 열어 주세요")
+    hard = [v for v in vs if v["severity"] == Severity.HARD and v["id"] not in (staffing_ack or ())]
     if hard:
         raise conflict("HARD_VIOLATIONS_EXIST", f"하드 위반 {len(hard)}건이 있어 확정할 수 없습니다", hard)
     # 소프트 위반은 확정을 막지 않는다. 확정 창에서 확정하는 것이 남은 소프트 위반 전체 확인이다.
-    # 위반 목록 조회는 최대 100건이라 개별 id 확인을 요구하면 100건 넘는 달은 확정할 수 없었다
+    if base_version is not None and any(v["id"] not in acknowledged for v in vs if v["severity"] == Severity.SOFT):
+        raise conflict("WARNINGS_CHANGED", "규칙 경고가 바뀌었습니다. 확정 창을 다시 열어 주세요")
     s.status, s.confirmed_at, s.confirmed_by = ScheduleStatus.CONFIRMED, now(), user_id
     s.confirm_count += 1
     s.confirmed_off_carry = {str(n): count for n, count in validator.unused_offs(r).items()}
@@ -182,6 +208,9 @@ def confirm(db: Session, user_id: uuid.UUID, schedule_id: uuid.UUID, acknowledge
                                                Schedule.year_month < s.year_month)):
         o.status = ScheduleStatus.ARCHIVED
     db.flush()
+    if staffing_ack:
+        audit.log(db, m.ward_id, user_id, "STAFFING_SHORTAGE_ACKNOWLEDGED", "SCHEDULE", s.id, None,
+                  {"version": base_version, "warnings": len(staffing_ack)})
     audit.log(db, m.ward_id, user_id, "SCHEDULE_CONFIRMED", "SCHEDULE", s.id, "DRAFT", f"CONFIRMED soft={len(vs)}")
     again = s.confirm_count > 1
     notifications.notify_ward(db, m.ward_id, NotificationType.SCHEDULE_CONFIRMED, f"{s.year_month} 근무표 확정",
@@ -458,7 +487,8 @@ def roster(db: Session, s: Schedule, *, lock_previous: bool = False) -> Roster:
     before = {n: row for n, row in _cells(db, prev.id).items() if n in rows} if prev else {}
     return Roster(first, [n.info() for n in nurses], cells, rules.load(db, s.ward_id),
                   _off_target(db, s), {}, {}, before,
-                  frozenset(rules.holiday_dates(db, s.ward_id, first)), carry)
+                  frozenset(rules.holiday_dates(db, s.ward_id, first)), carry,
+                  {date.fromisoformat(d): values for d, values in (s.daily_staffing or {}).items()})
 
 
 def view(db: Session, s: Schedule, m: Member, sort: str | None = None) -> dict:
@@ -488,6 +518,7 @@ def view(db: Session, s: Schedule, m: Member, sort: str | None = None) -> dict:
                         "nightBlocked": status[n.id] == NurseStatus.PREGNANT if m.is_head else None}
                        for n in r.nurses],
             "cells": cells, "coverage": _coverage(r),
+            "dailyStaffing": s.daily_staffing or {},
             "statistics": [_stat(r, n.id, holidays) for n in r.nurses if m.is_head or n.id == m.nurse_id],
             "confirmedAt": iso(s.confirmed_at), "offTarget": r.off_target,
             "holidays": [d.isoformat() for d in sorted(holidays)],
@@ -571,7 +602,7 @@ def _coverage(r: Roster) -> list[dict]:
         for duty in (Duty.D, Duty.E, Duty.N):
             have, need = c.get(duty, 0), goals[d][duty]
             out.append({"date": d.isoformat(), "dutyCode": duty, "actualCount": have, "requiredCount": need,
-                        "minimumCount": r.rules.required(duty),
+                        "minimumCount": r.required(duty, d),
                         "status": "UNDER" if have < need else "MET" if have == need else "OVER"})
     return out
 
@@ -591,6 +622,7 @@ def _stat(r: Roster, nurse_id, holidays: set[date]) -> dict:
     off_target = validator.off_target(r, next(n for n in r.nurses if n.id == nurse_id))
     return {"nurseId": nurse_id, **{str(k): c.get(k, 0) for k in Duty}, "offTarget": off_target,
             "remainingOff": max(off_target - c.get(Duty.O, 0), 0),
+            "excessOff": max(c.get(Duty.O, 0) - off_target, 0),
             "offCarry": r.off_carry.get(nurse_id, 0),
             "weekendWork": weekend, "holidayWork": holiday}
 

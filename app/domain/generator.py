@@ -410,7 +410,7 @@ class _Model:
             on = [n for n in r.nurses if n.affiliated(d) and n.staff_type == StaffType.NURSE]
             for x in (Duty.D, Duty.E, Duty.N):
                 assigned = sum(self.lit(n, d, x) * 1 for n in on)
-                need = r.rules.required(x)
+                need = r.required(x, d)
                 # 인력이 모자라면 D부터 비우고 E, N 순서로 지킨다
                 self.at_least(assigned, need, w if w is SKIP else w * SHORT_PRIORITY[x])
                 if w is not SKIP:
@@ -432,7 +432,7 @@ class _Model:
                 if not needs[code]:
                     continue
                 for x in (Duty.D, Duty.E, Duty.N):
-                    if r.rules.required(x) > 0:
+                    if r.required(x, d) > 0:
                         self.at_least(sum(self.lit(n, d, x) * 1 for n in on if n.duty_role in roles), 1,
                                       self.weight(code, COVERAGE_WEIGHT))
             if w_new is SKIP:
@@ -465,7 +465,9 @@ class _Model:
                     c += sum(self.r.cell(n.id, d) == Duty.AL for d in ds)
                 self.m.Add(hi >= c)
                 self.m.Add(lo <= c)
-            self.cost.append((100 if kind in (Duty.E, Duty.N) else FAIRNESS_WEIGHT, hi - lo))
+            # 야간 편차를 1단계부터 줄인다. 필요 인원 충족은 더 높은 우선순위를 갖는다.
+            weight = SOFTENED_WEIGHT if kind == Duty.N else 100 if kind == Duty.E else FAIRNESS_WEIGHT
+            self.cost.append((weight, hi - lo))
 
     def hint(self, cells: Cells):
         self.m.ClearHints()

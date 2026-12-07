@@ -28,7 +28,7 @@ def generate(r: Roster) -> Cells:
                 cells[n.id][d] = Duty.O if d.weekday() >= 5 or d in r.holidays else Duty.D
                 worked[n.id] += cells[n.id][d].is_work
         for duty in (Duty.N, Duty.E, Duty.D):
-            need = r.rules.required(duty) - coverage(cur, d).get(duty, 0)
+            need = r.required(duty, d) - coverage(cur, d).get(duty, 0)
             candidates = [n for n in r.nurses
                           if n.staff_type == StaffType.NURSE and n.affiliated(d)
                           and n.status != NurseStatus.ON_LEAVE and cells[n.id].get(d) is None]

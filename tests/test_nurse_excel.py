@@ -5,7 +5,7 @@ from pathlib import Path
 from openpyxl import load_workbook
 
 from app.business.common import today_kst
-from conftest import Api, err, ward_head
+from conftest import Api, add_nurses, err, ward_head
 
 
 def _template(h):
@@ -13,6 +13,19 @@ def _template(h):
     assert response.status_code == 200
     assert response.headers["content-type"].startswith("application/vnd.openxmlformats")
     return load_workbook(io.BytesIO(response.content))
+
+
+def test_export_roster_scopes_to_head_ward_and_keeps_names_as_text():
+    h = ward_head()
+    add_nurses(h, 1, prefix="=2+3")
+    add_nurses(ward_head(), 1, prefix="다른병동")
+    path = "/wards/me/nurses/export.xlsx"
+    err(Api()("GET", path), 401, "UNAUTHENTICATED")
+    response = h("GET", path)
+    assert response.status_code == 200
+    sheet = load_workbook(io.BytesIO(response.content)).active
+    data = {row[0].value: row[0].data_type for row in list(sheet.rows)[1:]}
+    assert data == {"=2+300": "s", "수간호사": "s"}
 
 
 def _put(sheet, row: int, values) -> None:

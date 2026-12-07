@@ -2,7 +2,7 @@
 import re
 import uuid
 from datetime import date
-from typing import Annotated
+from typing import Annotated, Literal
 
 from pydantic import (AfterValidator, BaseModel, ConfigDict, EmailStr, Field, StrictBool, StrictInt,
                       StringConstraints, field_validator)
@@ -161,6 +161,8 @@ class ForceOffPatch(Body):
 
 class Confirm(Body):
     acknowledged_soft_violation_ids: list[uuid.UUID] = []
+    acknowledged_staffing_violation_ids: list[uuid.UUID] = []
+    base_version: int | None = None
 
 
 class CellRef(Body):
@@ -170,8 +172,15 @@ class CellRef(Body):
 
 class GenerationStart(Body):
     fixed_cells: list[CellRef] = []
+    base_version: int | None = None
+    convert_to_annual_leave: list[CellRef] = []
     max_seconds: int | None = None
     allow_shortage: bool = False  # true면 인원 부족(STAFFING_SHORTAGE)이어도 만든다
+
+
+class DailyStaffing(Body):
+    base_version: int
+    minimum: dict[Literal["D", "E", "N"], Annotated[StrictInt, Field(ge=0, le=100)]]
 
 
 class Stop(Body):

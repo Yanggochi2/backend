@@ -226,6 +226,10 @@ class Roster:
     before: Cells = field(default_factory=dict)
     holidays: frozenset[date] = frozenset()
     off_carry: dict[object, int] = field(default_factory=dict)  # 간호사 id -> 확정된 지난달에 못 쓰고 이월된 O 수
+    daily_staffing: dict[date, dict[str, int]] = field(default_factory=dict)
+
+    def required(self, duty: Duty, day: date) -> int:
+        return self.daily_staffing.get(day, {}).get(duty, self.rules.required(duty))
 
     def days(self) -> list[date]:
         n = calendar.monthrange(self.month.year, self.month.month)[1]

@@ -6,11 +6,13 @@ from datetime import date, datetime
 from openpyxl import Workbook, load_workbook
 from openpyxl.styles import Font, PatternFill
 from openpyxl.worksheet.datavalidation import DataValidation
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.business import members, nurses
 from app.business.common import ApiException, today_kst, unprocessable
 from app.domain.model import DutyRole, Gender, NurseStatus, StaffType
+from app.persistence.models import Nurse
 
 XLSX = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
 MAX_ROWS = 500
@@ -42,6 +44,34 @@ STAFF_ALIASES = {
 class RowError(ValueError):
     def __init__(self, field: str, message: str):
         self.field, self.message = field, message
+
+
+def export_roster(db: Session, user_id: uuid.UUID, include_retired: bool) -> bytes:
+    member = members.require_head(db, user_id)
+    query = select(Nurse).where(Nurse.ward_id == member.ward_id)
+    if not include_retired:
+        query = query.where(Nurse.status != NurseStatus.RETIRED)
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "간호사 명단"
+    ws.append((*HEADERS, "권한", "소속 종료일"))
+    for cell in ws[1]:
+        cell.font = Font(bold=True)
+    for nurse in db.scalars(query.order_by(Nurse.name, Nurse.id)):
+        n = nurses.view(nurse, True)
+        years, months = divmod(n["careerMonths"], 12)
+        assistant = n["staffType"] == StaffType.NURSING_ASSISTANT
+        ws.append((n["name"], n["joinedYear"], n["staffType"], None if assistant else n["dutyRole"],
+                   None if assistant else ("Y" if n["isPreceptor"] else "N"), years, months, n["status"],
+                   n["affiliationStart"], "남성" if n["gender"] == Gender.MALE else "여성",
+                   n["role"], n["affiliationEnd"]))
+        ws.cell(ws.max_row, 1).data_type = "s"  # 이름이 '='로 시작해도 수식으로 열리지 않게 한다.
+    ws.freeze_panes = "A2"
+    ws.auto_filter.ref = ws.dimensions
+    for column in "ABCDEFGHIJKL":
+        ws.column_dimensions[column].width = 17
+    ws.column_dimensions["C"].width = 23
+    return _save(wb)
 
 
 def template(db: Session, user_id: uuid.UUID) -> bytes:

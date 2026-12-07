@@ -35,10 +35,10 @@ def recommend(r: Roster) -> dict:
                if n.staff_type == StaffType.NURSE and n.status != NurseStatus.ON_LEAVE and n.weekday_only]
     demand = 0
     for d in days:
-        demand += sum(current.values())
+        demand += sum(r.required(x, d) for x in (Duty.D, Duty.E, Duty.N))
         if d.weekday() < 5 and d not in r.holidays:
             on_d = sum(n.affiliated(d) and r.cell(n.id, d) in (None, Duty.D) for n in fixed_d)
-            demand -= min(current["D"], on_d)
+            demand -= min(r.required(Duty.D, d), on_d)
     # 여성 수간호사·차지는 +1 OFF를 평일 하루에 쓰므로(11/30) 그만큼 평일 D를 덜 선다 → 교대 간호사 몫이 는다
     for n in fixed_d:
         mine = [d for d in days if n.affiliated(d)]
@@ -72,20 +72,21 @@ def targets(r: Roster) -> dict:
     """
     days = r.days()
     base = {x: r.rules.required(x) for x in (Duty.D, Duty.E, Duty.N)}
-    rec = recommend(r)
-    extra, total = max(0, rec["surplus"]), sum(base.values())
-    if not extra or not total:
-        return {d: dict(base) for d in days}
+    minimum = {d: {x: r.required(x, d) for x in base} for d in days}
+    extra = max(0, recommend(r)["surplus"])
+    if not extra:
+        return minimum
     units = ceil(extra / len(days))
     day = base[Duty.D] + base[Duty.E]
     if not day:  # D/E 필요 인원이 없으면 남는 인원을 어디에도 올리지 않는다
-        return {d: dict(base) for d in days}
+        return minimum
     share = {Duty.D: units * base[Duty.D] // day, Duty.N: 0}
     share[Duty.E] = units - share[Duty.D]
     # 나머지는 비율의 소수점이 큰 쪽으로 (같으면 D)
     if share[Duty.E] and units * base[Duty.D] % day * 2 >= day:
         share[Duty.D], share[Duty.E] = share[Duty.D] + 1, share[Duty.E] - 1
-    return {d: {x: base[x] + share[x] for x in base} for d in days}
+    return {d: {x: need + (0 if x in r.daily_staffing.get(d, {}) else share[x])
+                for x, need in by_shift.items()} for d, by_shift in minimum.items()}
 
 
 def off_cut(r: Roster) -> tuple[int, int]:
@@ -96,11 +97,11 @@ def off_cut(r: Roster) -> tuple[int, int]:
     """
     rec = recommend(r)
     days = r.days()
-    base = sum(r.rules.required(x) for x in (Duty.D, Duty.E, Duty.N))
+    base = sum(r.required(x, d) for d in days for x in (Duty.D, Duty.E, Duty.N))
     extra = max(0, rec["surplus"])
     if not extra or not base:
         return 0, 0
-    short = sum(sum(v.values()) for v in targets(r).values()) - base * len(days) - extra
+    short = sum(sum(v.values()) for v in targets(r).values()) - base - extra
     shift = sum(1 for n in r.nurses if n.staff_type == StaffType.NURSE and n.status != NurseStatus.ON_LEAVE
                 and not n.weekday_only)
     if short <= 0 or not shift:

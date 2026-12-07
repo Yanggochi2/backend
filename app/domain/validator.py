@@ -56,7 +56,7 @@ def validate(r: Roster) -> list[Violation]:
                 out.append(Violation(SOFT, "SKILL_MIX", None, d, duty, f"{duty} 평균 숙련도 {avg:.1f} (목표 {goal})"))
         count = coverage(r, d)
         for duty in (Duty.D, Duty.E, Duty.N):
-            need, have = rules.required(duty), count.get(duty, 0)
+            need, have = r.required(duty, d), count.get(duty, 0)
             if have < need:
                 direction = "부족" if have < need else "초과"
                 out.append(Violation(
@@ -68,7 +68,7 @@ def validate(r: Roster) -> list[Violation]:
             if not has_role(r, roles):
                 continue
             for duty in (Duty.D, Duty.E, Duty.N):
-                if rules.required(duty) > 0 and not any(
+                if r.required(duty, d) > 0 and not any(
                         n.staff_type == StaffType.NURSE and n.duty_role in roles and n.affiliated(d)
                         and r.cell(n.id, d) == duty for n in r.nurses):
                     out.append(Violation(HARD, code, None, d, duty, f"{duty} 근무에 {label} 없음"))

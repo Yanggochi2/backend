@@ -22,6 +22,8 @@ def upgrade(engine):
             columns = {c["name"] for c in inspect(connection).get_columns("schedules")}
             if "confirmed_off_carry" not in columns:
                 connection.execute(text("ALTER TABLE schedules ADD COLUMN confirmed_off_carry JSON"))
+            if "daily_staffing" not in columns:
+                connection.execute(text("ALTER TABLE schedules ADD COLUMN daily_staffing JSON"))
         if "ward_rules" in inspect(connection).get_table_names():
             # 잠긴 규칙(예: 11/30 NIGHT_REST)을 예전에 꺼 두었거나 완화한 병동도 화면·수정이 실제 적용과 같게 켜진 HARD로 맞춘다
             from app.domain.rule_catalog import CATALOG
