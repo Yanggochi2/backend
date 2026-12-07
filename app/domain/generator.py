@@ -51,7 +51,7 @@ FOUND = (cp_model.OPTIMAL, cp_model.FEASIBLE)
 
 def generate(r: Roster, max_seconds: float | None = None, prefer: Cells | None = None) -> Cells:
     """
-    두 단계로 푼다. 1단계(시간의 30%)는 하드 규칙(큰 감점)만 줄여 위반 없는 해를 빨리 찾고,
+    두 단계로 푼다. 1단계(시간의 30%)는 큰 감점을 먼저 줄여 위반과 극단적인 편중이 적은 해를 찾고,
     2단계는 그 해를 시작점으로 소프트 규칙까지 최적화한다. 한 번에 풀면 소프트 감점에 묻혀 하드 위반이 늦게 사라진다.
     하드 규칙끼리(또는 고정 칸과) 부딪쳐 해가 없다고 나오면, 하드 규칙을 HARD_PENALTY 감점으로 바꿔 다시 푼다.
     그래야 부딪친 사람·날만 어긋나고 나머지 간호사의 OFF 개수 등은 그대로 맞는다.
@@ -95,8 +95,9 @@ def _solve(model: "_Model", start: Cells, deadline: float, total: float) -> Cell
     solver.parameters.random_seed = 0
     best = None
     for minimum, limit in ((SOFTENED_WEIGHT, total * 0.3), (0, None)):
-        objective = sum(w * e for w, e in model.cost if w >= minimum)
-        model.m.Minimize(objective)
+        priority_cost = sum(w * e for w, e in model.cost if w >= minimum)
+        # 교대에 한 숙련도만 몰린 초기 해는 나중에 바꾸기 어려워, 허용 범위를 벗어나는 팀은 먼저 줄인다.
+        model.m.Minimize(priority_cost + SKILL_OUT_WEIGHT * sum(model.skill_outliers))
         # 1단계가 일찍 끝나면 남은 시간을 모두 2단계에 쓴다
         remaining = deadline - time.monotonic()
         if remaining <= 0:
@@ -111,7 +112,7 @@ def _solve(model: "_Model", start: Cells, deadline: float, total: float) -> Cell
             model.hint(best)
             if minimum:
                 # 2단계가 1단계 결과(하드 규칙과 정원 미달)를 되돌리지 않게 묶는다
-                model.m.Add(objective <= round(solver.ObjectiveValue()))
+                model.m.Add(priority_cost <= solver.Value(priority_cost))
     return best
 
 
@@ -157,6 +158,7 @@ class _Model:
             ("MAX_CONSECUTIVE_WORK", "max"), ("MAX_CONSECUTIVE_NIGHTS", "max"), ("NIGHT_REST", "nights"))))
         self.timeline = [self.days[0] - timedelta(days=k) for k in range(lookback, 0, -1)] + self.days
         self.cost: list = []  # (가중치, 선형식)
+        self.skill_outliers: list = []
         self.free: dict = {}  # (간호사 id, 날짜) -> {Duty: BoolVar}
         for n in r.nurses:
             for d in self.days:
@@ -448,7 +450,7 @@ class _Model:
                     self.cost.append((w_skill, dev))
                     out = self.m.NewIntVar(0, 50 * len(on), "")
                     self.m.Add(out >= 10 * dev - int(10 * SKILL_TOLERANCE) * sum(self.lit(n, d, x) * 1 for n in shift))
-                    self.cost.append((SKILL_OUT_WEIGHT, out))
+                    self.skill_outliers.append(out)
             for code, roles in (("CHARGE_EVERY_SHIFT", {DutyRole.CHARGE}), ("SENIOR_EVERY_SHIFT", SENIOR_ROLES)):
                 if not needs[code]:
                     continue
