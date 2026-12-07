@@ -109,6 +109,13 @@ def import_nurses(file: UploadFile, user_id: UserId, db: DB):
     return _d(nurse_excel.import_nurses(db, user_id, _upload(file)))
 
 
+@api.get("/wards/me/nurses/export.xlsx")
+def export_nurse_roster(user_id: UserId, db: DB, includeRetired: bool = False):  # noqa: N803
+    data = nurse_excel.export_roster(db, user_id, includeRetired)
+    return Response(data, media_type=nurse_excel.XLSX,
+                    headers={"Content-Disposition": 'attachment; filename="nurse-roster.xlsx"'})
+
+
 @api.get("/wards/me/nurses/{nurse_id}")
 def get_nurse(nurse_id: uuid.UUID, user_id: UserId, db: DB):
     return _d(nurses.get(db, user_id, nurse_id))
@@ -206,6 +213,12 @@ def staffing_recommendation(schedule_id: uuid.UUID, user_id: UserId, db: DB):
     return _d(schedules.staffing_recommendation(db, user_id, schedule_id))
 
 
+@api.put("/wards/me/schedules/{schedule_id}/daily-staffing/{day}")
+def set_daily_staffing(schedule_id: uuid.UUID, day: date, body: s.DailyStaffing, user_id: UserId, db: DB,
+                       lock: LockToken = None):
+    return _d(schedules.set_daily_staffing(db, user_id, schedule_id, day, body.base_version, body.minimum, lock))
+
+
 @api.get("/wards/me/schedules/{schedule_id}/violations")
 def violations(schedule_id: uuid.UUID, user_id: UserId, db: DB, p: Page, severity: Severity | None = None,
                nurseId: uuid.UUID | None = None, ruleId: uuid.UUID | None = None):  # noqa: N803
@@ -214,7 +227,9 @@ def violations(schedule_id: uuid.UUID, user_id: UserId, db: DB, p: Page, severit
 
 @api.post("/wards/me/schedules/{schedule_id}/confirm")
 def confirm(schedule_id: uuid.UUID, user_id: UserId, db: DB, body: s.Confirm | None = None):
-    return _d(schedules.confirm(db, user_id, schedule_id, set(body.acknowledged_soft_violation_ids if body else [])))
+    body = body or s.Confirm()
+    return _d(schedules.confirm(db, user_id, schedule_id, set(body.acknowledged_soft_violation_ids),
+                                body.base_version, set(body.acknowledged_staffing_violation_ids)))
 
 
 @api.post("/wards/me/schedules/{schedule_id}/confirmation-cancellations")
@@ -263,13 +278,20 @@ def take_over_lock(schedule_id: uuid.UUID, user_id: UserId, db: DB, body: s.Reas
 
 
 # --- 자동 생성 (GEN)
+@api.post("/wards/me/schedules/{schedule_id}/generation-preflight")
+def generation_preflight(schedule_id: uuid.UUID, user_id: UserId, db: DB, body: s.GenerationStart):
+    return _d(generations.preflight(db, user_id, schedule_id, [(c.nurse_id, c.date) for c in body.fixed_cells]))
+
+
 @api.post("/wards/me/schedules/{schedule_id}/generations", status_code=202)
 def start_generation(schedule_id: uuid.UUID, user_id: UserId, db: DB, tasks: BackgroundTasks,
                      body: s.GenerationStart | None = None,
                      lock: LockToken = None):
     body = body or s.GenerationStart()
     fixed = [(c.nurse_id, c.date) for c in body.fixed_cells]
-    job = generations.start(db, user_id, schedule_id, fixed, body.max_seconds, lock, body.allow_shortage)
+    convert = [(c.nurse_id, c.date) for c in body.convert_to_annual_leave]
+    job = generations.start(db, user_id, schedule_id, fixed, body.max_seconds, lock, body.allow_shortage,
+                            base_version=body.base_version, convert=convert)
     tasks.add_task(generations.run, job["id"])
     return _d(job)
 

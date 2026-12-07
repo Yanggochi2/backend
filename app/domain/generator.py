@@ -28,6 +28,7 @@ WEIGHTS = {"NIGHT_GAP": SOFTENED_WEIGHT, "WISH_OFF_IGNORED": 40, "MAX_MONTHLY_NI
            "PRECEPTOR_MISMATCH": 5, "SKILL_MIX": 5}
 SKILL_OUT_WEIGHT = 100  # 근무 평균 숙련도가 허용 범위를 벗어난 정도
 FAIRNESS_WEIGHT = 10
+NIGHT_FAIRNESS_WEIGHT = 200
 # 날짜별 적정 인원(staffing.targets)에서 1명 벗어날 때마다. 1단계(SOFTENED_WEIGHT 이상)에서 맞춘다
 TARGET_WEIGHT = 1_000
 OFF_EXACT_WEIGHT = 30  # 허용 편차 안에서도 목표에 가깝게
@@ -410,7 +411,7 @@ class _Model:
             on = [n for n in r.nurses if n.affiliated(d) and n.staff_type == StaffType.NURSE]
             for x in (Duty.D, Duty.E, Duty.N):
                 assigned = sum(self.lit(n, d, x) * 1 for n in on)
-                need = r.rules.required(x)
+                need = r.required(x, d)
                 # 인력이 모자라면 D부터 비우고 E, N 순서로 지킨다
                 self.at_least(assigned, need, w if w is SKIP else w * SHORT_PRIORITY[x])
                 if w is not SKIP:
@@ -432,7 +433,7 @@ class _Model:
                 if not needs[code]:
                     continue
                 for x in (Duty.D, Duty.E, Duty.N):
-                    if r.rules.required(x) > 0:
+                    if r.required(x, d) > 0:
                         self.at_least(sum(self.lit(n, d, x) * 1 for n in on if n.duty_role in roles), 1,
                                       self.weight(code, COVERAGE_WEIGHT))
             if w_new is SKIP:
@@ -465,7 +466,9 @@ class _Model:
                     c += sum(self.r.cell(n.id, d) == Duty.AL for d in ds)
                 self.m.Add(hi >= c)
                 self.m.Add(lo <= c)
-            self.cost.append((100 if kind in (Duty.E, Duty.N) else FAIRNESS_WEIGHT, hi - lo))
+            # 인원·휴식 제약의 1차 배치를 찾은 뒤 야간 불균형을 우선 줄인다.
+            weight = NIGHT_FAIRNESS_WEIGHT if kind == Duty.N else 100 if kind == Duty.E else FAIRNESS_WEIGHT
+            self.cost.append((weight, hi - lo))
 
     def hint(self, cells: Cells):
         self.m.ClearHints()

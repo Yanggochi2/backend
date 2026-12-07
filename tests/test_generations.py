@@ -39,6 +39,68 @@ def test_fixed_cells_are_kept():
     assert next(c for c in cells if c["nurseId"] == a and c["date"] == d)["dutyCode"] == "ED"
 
 
+def test_preflight_conversion_requires_exact_consent_and_rolls_back_on_shortage(monkeypatch):
+    h = ward_head(1, 0, 0)
+    nurse = add_nurses(h, 1)[0]
+    s = h.data("POST", "/wards/me/schedules", {"yearMonth": YM})
+    path = f"/wards/me/schedules/{s['id']}"
+    refs = [{"nurseId": nurse, "date": cell["date"]} for cell in s["cells"] if cell["nurseId"] == nurse]
+    edited = h.data("PATCH", path + "/cells", {
+        "baseVersion": s["version"], "changes": [{**ref, "dutyCode": "O"} for ref in refs],
+    })
+    preview = h.data("POST", path + "/generation-preflight", {"fixedCells": refs})
+    plan = [{k: row[k] for k in ("nurseId", "date")} for row in preview["excessOffs"]]
+    target = next(row["offTarget"] for row in s["statistics"] if row["nurseId"] == nurse)
+    assert plan == refs[target:] and len(plan) > 1
+    assert preview["dailyShortages"]
+    body = {"baseVersion": edited["version"], "fixedCells": refs, "convertToAnnualLeave": plan}
+    err(h("POST", path + "/generations", {**body, "convertToAnnualLeave": plan[1:]}), 422, "OFF_CONVERSION_CHANGED")
+    err(h("POST", path + "/generations", body), 422, "STAFFING_SHORTAGE")
+    unchanged = h.data("GET", path)
+    assert unchanged["version"] == edited["version"]
+    assert all(c["dutyCode"] == "O" for c in unchanged["cells"] if c["nurseId"] == nurse)
+    monkeypatch.setattr(generations, "run", lambda _: None)
+    h.data("POST", path + "/generations", {**body, "allowShortage": True}, status=202)
+    saved = h.data("GET", path)
+    assert [c["date"] for c in saved["cells"] if c["nurseId"] == nurse and c["dutyCode"] == "AL"] == [
+        x["date"] for x in plan
+    ]
+    stats = next(row for row in saved["statistics"] if row["nurseId"] == nurse)
+    assert (stats["O"], stats["remainingOff"], stats["excessOff"]) == (target, 0, 0)
+
+
+def test_daily_minimum_applies_only_to_selected_date_and_can_reset():
+    h = ward_head(1, 0, 0)
+    s = h.data("POST", "/wards/me/schedules", {"yearMonth": YM})
+    date = NEXT.isoformat()
+    path = f"/wards/me/schedules/{s['id']}/daily-staffing/{date}"
+    saved = h.data("PUT", path, {"baseVersion": s["version"], "minimum": {"E": 6}})
+    assert saved["dailyStaffing"] == {date: {"E": 6}}
+    assert {r["date"]: r["minimumCount"] for r in saved["coverage"] if r["dutyCode"] == "E" and r["minimumCount"]} == {date: 6}
+    err(h("PUT", path, {"baseVersion": s["version"], "minimum": {}}), 409, "VERSION_CONFLICT")
+    reset = h.data("PUT", path, {"baseVersion": saved["version"], "minimum": {}})
+    assert reset["dailyStaffing"] == {}
+    assert all(r["minimumCount"] == 0 for r in reset["coverage"] if r["dutyCode"] == "E")
+
+
+def test_head_can_confirm_exact_staffing_warnings_without_changing_coverage_rule():
+    h = ward_head(1, 0, 0)
+    s = h.data("POST", "/wards/me/schedules", {"yearMonth": YM})
+    path = f"/wards/me/schedules/{s['id']}"
+    warnings = h("GET", path + "/violations?size=100").json()["data"]
+    staffing = [v["id"] for v in warnings if v["ruleCode"] == "COVERAGE"]
+    soft = [v["id"] for v in warnings if v["severity"] == "SOFT"]
+    assert len(staffing) > 1
+    body = {"baseVersion": s["version"], "acknowledgedSoftViolationIds": soft}
+    err(h("POST", path + "/confirm", body), 409, "HARD_VIOLATIONS_EXIST")
+    err(h("POST", path + "/confirm", {**body, "acknowledgedStaffingViolationIds": staffing[1:]}), 409, "WARNINGS_CHANGED")
+    confirmed = h.data("POST", path + "/confirm", {**body, "acknowledgedStaffingViolationIds": staffing})
+    assert confirmed["status"] == "CONFIRMED"
+    link = h.data("POST", path + "/share-link", status=201)
+    assert Api().data("GET", f"/shared/schedules/{link['shareToken']}")["yearMonth"] == YM
+    assert next(r for r in h.data("GET", "/wards/me/rules") if r["code"] == "COVERAGE")["severity"] == "HARD"
+
+
 def test_no_solution_partial_result_and_relaxation():
     h = ward_head(3, 3, 3)  # 수간호사 1명뿐
     s = h.data("POST", "/wards/me/schedules", {"yearMonth": YM})

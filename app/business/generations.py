@@ -3,6 +3,7 @@ import json
 import logging
 import uuid
 from datetime import date, timedelta
+from itertools import combinations
 
 from sqlalchemy import select, update
 from sqlalchemy.orm import Session
@@ -10,36 +11,109 @@ from sqlalchemy.orm import Session
 from app.business import audit, members, rules, schedules
 from app.business.common import bad_request, conflict, iso, not_found, parse_month, unprocessable
 from app.domain import generator, staffing, validator
-from app.domain.model import Cells, Duty, GenerationStatus, Roster, ScheduleStatus, Severity, Violation
+from app.domain.model import Cells, Duty, DutyRole, GenerationStatus, NurseStatus, Roster, ScheduleStatus, Severity, Violation
 from app.persistence.db import SessionLocal, now
 from app.persistence.models import GenerationJob, Schedule
 
 MAX_SECONDS = 60  # 서버 설정 상한
 RUNNING = (GenerationStatus.QUEUED, GenerationStatus.RUNNING)
 log = logging.getLogger(__name__)
+SHIFTS = (Duty.D, Duty.E, Duty.N)
+
+
+def _generation_inputs(r: Roster, fixed: list[tuple[uuid.UUID, date]]) -> Roster:
+    rows = {n.id: n for n in r.nurses}
+    if not rows:
+        raise unprocessable("PRECONDITION_FAILED", "소속 간호사가 없습니다")
+    for nurse_id, day in fixed:
+        if nurse_id not in rows or day.replace(day=1) != r.month or not rows[nurse_id].affiliated(day):
+            raise unprocessable("PRECONDITION_FAILED", f"이 근무표에서 고정할 수 없는 셀입니다: {nurse_id} {day}")
+    keep = set(fixed)
+    return r.with_cells({nurse_id: {day: duty for day, duty in row.items()
+                                   if duty in (Duty.AL, Duty.ED) or (nurse_id, day) in keep}
+                         for nurse_id, row in r.cells.items()})
+
+
+def _excess_offs(r: Roster) -> list[dict]:
+    result = []
+    for nurse in r.nurses:
+        if nurse.status == NurseStatus.ON_LEAVE:
+            continue
+        offs = sorted((day for day, duty in r.cells.get(nurse.id, {}).items() if duty == Duty.O and nurse.affiliated(day)),
+                      key=lambda day: (nurse.weekday_only and day.weekday() < 5 and day not in r.holidays, day))
+        for day in offs[validator.off_target(r, nurse):]:
+            result.append({"nurseId": nurse.id, "name": nurse.name, "date": day.isoformat()})
+    return result
+
+
+def _daily_shortages(r: Roster) -> list[dict]:
+    if not r.rules.enabled("COVERAGE"):
+        return []
+    shortages = []
+    for day in r.days():
+        candidates = {duty: set() for duty in SHIFTS}
+        newcomers = set()
+        for n in r.nurses:
+            if not n.affiliated(day) or n.status == NurseStatus.ON_LEAVE:
+                continue
+            cell = r.cell(n.id, day)
+            if n.weekday_only:
+                allowed = (Duty.D,) if day.weekday() < 5 and day not in r.holidays else ()
+            elif n.duty_role == DutyRole.NIGHT_ONLY:
+                allowed = () if n.status == NurseStatus.PREGNANT else (Duty.N,)
+            else:
+                allowed = SHIFTS if n.status != NurseStatus.PREGNANT else (Duty.D, Duty.E)
+            for duty in allowed:
+                if cell is None or cell == duty:
+                    candidates[duty].add(n.id)
+                    if duty == Duty.N and n.duty_role == DutyRole.NEW:
+                        newcomers.add(n.id)
+        if r.rules.enabled("NEW_NIGHT_ALONE") and len(candidates[Duty.N] - newcomers) < r.rules.parameter(
+                "NEW_NIGHT_ALONE", "minExperienced"):
+            candidates[Duty.N] -= newcomers
+        # 같은 간호사를 여러 듀티에 중복 집계해 부족을 놓치지 않는다.
+        shifts = [duty for duty in SHIFTS if r.required(duty, day)]
+        for size in range(1, len(shifts) + 1):
+            for duties in combinations(shifts, size):
+                required = sum(r.required(duty, day) for duty in duties)
+                available = len(set().union(*(candidates[duty] for duty in duties)))
+                if available < required:
+                    shortages.append({"date": day.isoformat(), "duties": duties, "available": available, "minimum": required})
+    return shortages
+
+
+def preflight(db: Session, user_id: uuid.UUID, schedule_id: uuid.UUID,
+              fixed: list[tuple[uuid.UUID, date]]) -> dict:
+    m = members.require_head(db, user_id)
+    s = schedules.find(db, m, schedule_id)
+    r = _generation_inputs(schedules.roster(db, s), fixed)
+    return {"baseVersion": s.version, "excessOffs": _excess_offs(r), "dailyShortages": _daily_shortages(r)}
 
 
 def start(db: Session, user_id: uuid.UUID, schedule_id: uuid.UUID, fixed: list[tuple[uuid.UUID, date]],
-          max_seconds: int | None, lock_token: str | None, allow_shortage: bool = False) -> dict:
+          max_seconds: int | None, lock_token: str | None, allow_shortage: bool = False, *,
+          base_version: int | None = None, convert: list[tuple[uuid.UUID, date]] | None = None) -> dict:
     """allow_shortage: 인원이 모자란 줄 알고도 만든다 (수간호사가 STAFFING_SHORTAGE 경고를 보고 고른 경우)"""
     m = members.require_head(db, user_id)
     s = schedules.find(db, m, schedule_id)
-    schedules.editable(db, s, m, lock_token, None)
+    schedules.editable(db, s, m, lock_token, base_version)
     schedules.require_previous_confirmed(db, m.ward_id, parse_month(s.year_month))
     if max_seconds is not None and not 1 <= max_seconds <= MAX_SECONDS:
         raise bad_request("VALIDATION_ERROR", f"maxSeconds는 1~{MAX_SECONDS}", "maxSeconds")
-    r = schedules.roster(db, s)
-    if not r.nurses:
-        raise unprocessable("PRECONDITION_FAILED", "소속 간호사가 없습니다")
-    rows = {n.id for n in r.nurses}
-    for nurse_id, d in fixed:
-        if nurse_id not in rows or d.replace(day=1) != r.month:
-            raise unprocessable("PRECONDITION_FAILED", f"이 근무표의 셀이 아닙니다: {nurse_id} {d}")
-    # 인원이 모자라면 생성 전에 막는다. 필요 인원을 낮추는 대신 몇 명이 모자란지 알린다 (11/23 미팅)
-    if not allow_shortage and (short := staffing.shortage(r)):
-        raise unprocessable("STAFFING_SHORTAGE",
-                            f"지금 인원으로는 하루 필요 인원을 채울 수 없습니다. 간호사 약 {short['nursesNeeded']}명이 더 필요합니다",
-                            short)
+    r = _generation_inputs(schedules.roster(db, s), fixed)
+    if convert:
+        expected = {(x["nurseId"], date.fromisoformat(x["date"])) for x in _excess_offs(r)}
+        if base_version is None or set(convert) != expected or len(convert) != len(expected):
+            raise unprocessable("OFF_CONVERSION_CHANGED", "연차로 전환할 OFF가 바뀌었습니다. 다시 확인해 주세요")
+        schedules.apply_changes(db, s, [(n, d, Duty.AL) for n, d in convert])
+        audit.log(db, m.ward_id, user_id, "EXCESS_OFF_CONVERTED", "SCHEDULE", s.id, None, f"{len(convert)} cells")
+        r = _generation_inputs(schedules.roster(db, s), fixed)
+    if not allow_shortage and r.rules.enabled("COVERAGE"):
+        short, daily = staffing.shortage(r), _daily_shortages(r)
+        if short or daily:
+            message = (f"간호사 약 {short['nursesNeeded']}명이 더 필요합니다" if short and not daily
+                       else "현재 인원과 고정 근무로 최소 인원을 채울 수 없는 날이 있습니다")
+            raise unprocessable("STAFFING_SHORTAGE", message, {**(short or {}), "dailyShortages": daily})
     # PostgreSQL의 행 잠금과 함께 SQLite에서도 한 요청만 상태를 전환할 수 있게 한다.
     updated = db.execute(update(Schedule).where(Schedule.id == s.id, Schedule.status == ScheduleStatus.DRAFT,
                                                Schedule.version == s.version).values(status=ScheduleStatus.GENERATING))
@@ -82,30 +156,8 @@ def run(job_id: uuid.UUID) -> None:
 
 
 def _generate(r: Roster, fixed: list[tuple[uuid.UUID, date]], max_seconds: int) -> tuple[Cells, list[Violation], int]:
-    # 연차(AL)·교육/학회(ED)와 고정 셀만 남기고 나머지를 다시 짠다
-    keep = set(fixed)
-    kept: Cells = {}
-    for nurse_id, row in r.cells.items():
-        for d, x in row.items():
-            if x in (Duty.AL, Duty.ED) or (nurse_id, d) in keep:
-                kept.setdefault(nurse_id, {})[d] = x
-    cells = generator.generate(r.with_cells(kept), max_seconds)
-    after = r.with_cells(cells)
-    vs = validator.validate(after)
-    hard = [v for v in vs if v.severity == Severity.HARD]
-    # 그대로 두라고 한 칸이 필수 규칙과 부딪치면(손으로 고친 칸, 새로 온 간호사 등) 해가 나오지 않는다.
-    # 그때는 그 칸들을 못 박지 않고 "되도록 그대로"로 바꿔 한 번 더 짠다. 꼭 바꿔야 하는 칸만 바뀐다 (#99)
-    changed = 0
-    prefer = {n: {d: x for d, x in row.items() if x not in (Duty.AL, Duty.ED)} for n, row in kept.items()}
-    if hard and any(prefer.values()):
-        loose = {n: {d: x for d, x in row.items() if x in (Duty.AL, Duty.ED)} for n, row in kept.items()}
-        retry = generator.generate(r.with_cells(loose), max_seconds, prefer=prefer)
-        retry_vs = validator.validate(r.with_cells(retry))
-        retry_hard = [v for v in retry_vs if v.severity == Severity.HARD]
-        if len(retry_hard) < len(hard):
-            cells, vs = retry, retry_vs
-            changed = sum(1 for n, row in prefer.items() for d, x in row.items() if cells.get(n, {}).get(d) != x)
-    return cells, vs, changed
+    cells = generator.generate(_generation_inputs(r, fixed), max_seconds)
+    return cells, validator.validate(r.with_cells(cells)), 0
 
 
 def _finish(db: Session, s: Schedule, job: GenerationJob, cells: Cells, vs: list[Violation],
