@@ -99,6 +99,23 @@ def off_target(r: Roster, n) -> int:
     return target
 
 
+def excess_off_groups(r: Roster) -> list[dict]:
+    """OFF를 목표보다 많이 사용한 간호사와 연차로 확인할 수 있는 OFF 날짜."""
+    groups = []
+    tolerance = r.rules.parameter("OFF_TARGET", "maxDeviation")
+    for nurse in r.nurses:
+        if nurse.staff_type != StaffType.NURSE or nurse.status == NurseStatus.ON_LEAVE:
+            continue
+        offs = sorted((day for day, duty in r.cells.get(nurse.id, {}).items()
+                       if duty == Duty.O and nurse.affiliated(day) and day.replace(day=1) == r.month),
+                      key=lambda day: (nurse.weekday_only and day.weekday() < 5 and day not in r.holidays, day))
+        excess = len(offs) - off_target(r, nurse)
+        if excess > tolerance:
+            groups.append({"nurseId": nurse.id, "name": nurse.name, "excessCount": excess,
+                           "dates": [day.isoformat() for day in offs]})
+    return groups
+
+
 def unused_offs(r: Roster) -> dict:
     """
     그 달에 O 목표보다 덜 쉰 만큼 (다음 달로 이월). 교대 근무 간호사만, 초과 사용은 깎지 않는다.

@@ -46,9 +46,28 @@ def recommend(r: Roster) -> dict:
         rest = sum(d.weekday() >= 5 or d in r.holidays for d in mine)
         taken = sum(r.cell(n.id, d) == Duty.O for d in mine if d.weekday() < 5 and d not in r.holidays)
         demand += max(0, off_target(r, n) - rest - taken)
+    surplus = supply - demand
     return {"recommended": rec, "current": current, "supply": supply, "demand": demand, "nightCapacity": night_cap,
-            # 양수: 남는 근무일(연차·초과 D로 흘러감), 음수: 모자란 근무일(O 미사용·이월)
-            "surplus": supply - demand}
+            "surplus": surplus, "surplusRecommended": _surplus_recommendation(r, current, surplus, days)}
+
+
+def _surplus_recommendation(r: Roster, current: dict, surplus: int, days: list[date]) -> dict:
+    """남는 근무일 범위에서 D/E 정원만 늘리는 제안. 날짜별 예외와 야간 정원은 유지한다."""
+    recommended = dict(current)
+    adjustable = [duty for duty in ("D", "E") if current[duty] > 0
+                  and any(duty not in r.daily_staffing.get(day, {}) for day in days)]
+    budget = surplus // len(days)
+    if not adjustable or budget <= 0:
+        return recommended
+    total = sum(current[duty] for duty in adjustable)
+    distributed = 0
+    for duty in adjustable:
+        portion = budget * current[duty] // total
+        recommended[duty] += portion
+        distributed += portion
+    remainder = max(adjustable, key=lambda duty: budget * current[duty] % total)
+    recommended[remainder] += budget - distributed
+    return recommended
 
 
 def shortage(r: Roster) -> dict | None:
