@@ -128,6 +128,32 @@ def test_greedy_fallback_fills_daily_targets_not_just_minimum():
     assert len(met) >= 20, len(met)
 
 
+def test_greedy_fills_both_shift_minimums_before_surplus():
+    from app.domain import greedy, staffing
+    from app.domain.validator import coverage
+
+    ns = [nurse(i) if i < 3 else replace(nurse(i), affiliation_start=DAYS[1]) for i in range(1, 9)]
+    r = Roster(NOV, ns, {}, rules(1, 1, 0), 8)
+    assert staffing.targets(r)[DAYS[0]][Duty.E] > 1
+    out = r.with_cells(greedy.generate(r))
+    assert coverage(out, DAYS[0]) == {Duty.D: 1, Duty.E: 1}
+
+
+def test_greedy_surplus_does_not_remove_following_day_minimum():
+    from app.domain import greedy, staffing
+    from app.domain.validator import coverage
+
+    ns = [nurse(i) if i < 4 else replace(nurse(i), affiliation_start=DAYS[2]) for i in range(1, 9)]
+    fixed = {i: {DAYS[1]: Duty.AL} for i in (1, 2)}
+    settings = rules(1, 1, 0, MAX_CONSECUTIVE_WORK={"parameters": {"max": 1}})
+    r = Roster(NOV, ns, fixed, settings, 8, daily_staffing={DAYS[1]: {"E": 0}})
+    assert staffing.targets(r)[DAYS[0]][Duty.E] > 1
+    out = r.with_cells(greedy.generate(r))
+    assert out.cell(3, DAYS[0]) == Duty.O
+    assert coverage(out, DAYS[1])[Duty.D] == 1
+    assert all(out.cell(i, DAYS[1]) == Duty.AL for i in (1, 2))
+
+
 def test_fixed_excess_off_does_not_relax_other_nurses_off_limits():
     affected, other = nurse(1), nurse(2)
     fixed = {affected.id: {day: Duty.O for day in DAYS[:12]}}
