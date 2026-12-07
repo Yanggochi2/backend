@@ -113,3 +113,16 @@ def test_one_conflicting_nurse_does_not_break_everyone_elses_off():
     assert all(offs[n.id] == 8 for n in ns[1:]), offs
     # 남는 위반은 부딪친 1번에게만 생긴다 (어떤 규칙으로 어긋날지는 탐색 결과에 따라 다를 수 있다)
     assert all(v.nurse_id == 1 for v in hard(vs)), hard(vs)
+
+
+def test_greedy_fallback_fills_daily_targets_not_just_minimum():
+    """대체 생성기도 인력이 남으면 최소 인원이 아니라 적정 인원(staffing.targets)까지 채운다 (예전엔 매일 D 7/9)"""
+    from app.domain import greedy, staffing
+    from app.domain.validator import coverage
+    ns = [nurse(i) for i in range(1, 27)]
+    r = Roster(NOV, ns, {}, rules(5, 4, 3), 9)
+    goals = staffing.targets(r)
+    assert goals[NOV][Duty.D] > 5, goals[NOV]
+    out = r.with_cells(greedy.generate(r))
+    met = [d for d in DAYS if all(coverage(out, d).get(x, 0) >= goals[d][x] for x in goals[d])]
+    assert len(met) >= 20, len(met)

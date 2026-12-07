@@ -7,6 +7,7 @@ GEN-01 대체 생성기 (CP-SAT이 시간 안에 해를 못 찾을 때). 날짜 
 from datetime import date, timedelta
 
 from app.domain.model import Cells, Duty, DutyRole, NurseInfo, NurseStatus, Roster, StaffType
+from app.domain import staffing
 from app.domain.rule_engine import can_assign
 from app.domain.validator import coverage, off_target
 
@@ -17,6 +18,8 @@ def generate(r: Roster) -> Cells:
     days = r.days()
     worked = {n.id: sum(1 for duty in cells[n.id].values() if duty.is_work) for n in r.nurses}
     nights = {n.id: sum(1 for duty in cells[n.id].values() if duty == Duty.N) for n in r.nurses}
+    # CP-SAT과 같은 날짜별 적정 인원(인력이 남으면 최소 인원보다 많다). 최소 인원만 채우면 화면에 매일 부족으로 보인다
+    goals = staffing.targets(r)
     work_goal = {
         n.id: max(0, sum(n.affiliated(d) for d in days) - off_target(r, n))  # 성별·이월·소속 기간 반영
         for n in r.nurses
@@ -29,11 +32,13 @@ def generate(r: Roster) -> Cells:
                 cells[n.id][d] = Duty.O if d.weekday() >= 5 or d in r.holidays else Duty.D
                 worked[n.id] += cells[n.id][d].is_work
         for duty in (Duty.N, Duty.E, Duty.D):
-            need = r.required(duty, d) - coverage(cur, d).get(duty, 0)
+            need = goals[d][duty] - coverage(cur, d).get(duty, 0)
             candidates = [n for n in r.nurses
                           if n.staff_type == StaffType.NURSE and n.affiliated(d)
                           and n.status != NurseStatus.ON_LEAVE and cells[n.id].get(d) is None]
             candidates.sort(key=lambda n: (
+                # 나이트는 나이트를 적게 받은 사람부터(2개 단위, 같으면 어제 N을 잇는다) (OFF 목표보다 먼저 본다: 적정 인원까지 채우면 일부가 데이·이브닝만 받는다)
+                nights[n.id] // 2 if duty == Duty.N else 0,
                 worked[n.id] >= work_goal[n.id],                  # OFF 목표를 이미 채운 사람은 후순위
                 # 나이트 순서는 _night_order (12/1 시연: 신입을 맨 뒤로 미루면 신입만 나이트가 거의 없다).
                 # 신입 혼자 나이트는 can_assign(NEW_NIGHT_ALONE)이 막는다
