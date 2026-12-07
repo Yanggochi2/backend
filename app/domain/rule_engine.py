@@ -4,10 +4,10 @@ from datetime import date, timedelta
 from app.domain.model import Duty, DutyRole, NurseInfo, NurseStatus, Roster, StaffType, Violation
 
 
-REVERSE = {(Duty.E, Duty.D), (Duty.N, Duty.D), (Duty.N, Duty.E)}  # 역순환: 근무 사이 휴식이 11시간 미만
+REVERSE = ((Duty.E, Duty.D), (Duty.N, Duty.D), (Duty.N, Duty.E))
 
 
-def assignment_violations(r: Roster, n: NurseInfo, d: date) -> list[Violation]:
+def assignment_violations(r: Roster, n: NurseInfo, d: date, *, for_generation: bool = False) -> list[Violation]:
     rules, x, out = r.rules, r.cell(n.id, d), []
 
     def add(code, message):
@@ -43,10 +43,17 @@ def assignment_violations(r: Roster, n: NurseInfo, d: date) -> list[Violation]:
     p = [r.cell(n.id, d - i * one) for i in range(1, max(k, 3) + 2)]  # p[0] = 전날
     p1, p2, p3 = p[0], p[1], p[2]
     if (p1, Duty.D if x == Duty.ED else x) in REVERSE:
-        add("NIGHT_TO_DAY", f"역순환 {p1}→{x} (근무 사이 휴식 11시간 미만)")
+        add("NIGHT_TO_DAY", f"역순환 {p1}→{x} (교대 간 휴식 확인 필요)")
     # 야간 k일(기본 3) 연속 후 다음 날은 OFF (11/30: 2일 → 1일). 지난달 말 나이트와 이어서 센다
-    if x is not None and x.is_work and x != Duty.N and all(v == Duty.N for v in p[:k]):
+    if x is not None and x.is_work and all(v == Duty.N for v in p[:k]):
         add("NIGHT_REST", f"야간 {k}일 연속 후 다음 날 OFF 필요")
+    if x is not None and x.is_work:
+        after_block = x != Duty.N and p1 == p2 == Duty.N
+        # 생성 중 미래 고정 근무 앞의 빈 칸 하나만으로는 회복 휴무를 확보할 수 없다.
+        rest_or_blank = p1 in (Duty.O, Duty.AL) or (for_generation and p1 is None)
+        after_one_rest = rest_or_blank and p2 == p3 == Duty.N
+        if after_block or after_one_rest:
+            add("NIGHT_RECOVERY", "야간을 이틀 이상 연속한 뒤 휴무 이틀이 필요합니다")
     # 나이트 사이 휴무가 하루뿐 (12/1 시연: N N N O N N N). 이틀 이상 쉬고 다시 나이트
     if x == Duty.N and p1 is not None and not p1.is_work and p2 == Duty.N:
         add("NIGHT_GAP", "나이트 사이 휴무가 하루뿐 (이틀 이상 쉬고 다시 나이트)")
@@ -76,11 +83,16 @@ def assignment_violations(r: Roster, n: NurseInfo, d: date) -> list[Violation]:
 
 
 def can_assign(r: Roster, n: NurseInfo, duty: Duty, d: date) -> bool:
-    """고정된 미래 셀·월 경계를 포함해 이번 배정이 새 HARD 위반을 만드는지 검사한다."""
+    """고정된 미래 셀·월 경계를 포함해 새 하드 위반과 회복 부족을 막는다."""
     candidate = r.with_cells({**r.cells, n.id: {**r.cells.get(n.id, {}), d: duty}})
     # 역순환·야간 휴식은 뒤 3일까지 영향을 준다. 연속 규칙은 최대 31일
     days = [day for day in r.days() if d <= day <= d + timedelta(days=31)]
-    existing = {(v.rule_id, v.date) for day in days for v in assignment_violations(r, n, day)
-                if r.rules.enforced(v.rule_id)}
-    return not any(r.rules.enforced(v.rule_id) and (v.rule_id, v.date) not in existing
-                   for day in days for v in assignment_violations(candidate, n, day))
+
+    def protects(code):
+        # 기존 수동·고정 배정에는 회복 권고를 보여 주고, 새 자동 배정은 실제로 피한다.
+        return code == "NIGHT_RECOVERY" or r.rules.enforced(code)
+
+    existing = {(v.rule_id, v.date) for day in days for v in assignment_violations(r, n, day, for_generation=True)
+                if protects(v.rule_id)}
+    return not any(protects(v.rule_id) and (v.rule_id, v.date) not in existing
+                   for day in days for v in assignment_violations(candidate, n, day, for_generation=True))

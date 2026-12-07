@@ -86,10 +86,11 @@ def night_shortage(r: Roster) -> dict | None:
         possible = night_opportunities(r, nurse, days)
         if not possible:
             continue
-        limit = NIGHT_ONLY_MAX_NIGHTS if nurse.duty_role == DutyRole.NIGHT_ONLY else ordinary_limit
+        dedicated = nurse.duty_role == DutyRole.NIGHT_ONLY
+        limit = NIGHT_ONLY_MAX_NIGHTS if dedicated else ordinary_limit
         # 이미 고정된 N은 상한을 넘었어도 지킬 수밖에 있으므로 그 배정만큼은 포함한다.
         fixed = sum(nurse.affiliated(day) and r.cell(nurse.id, day) == Duty.N for day in days)
-        capacity += min(possible, max(limit, fixed)) if capped else possible
+        capacity += min(possible, max(limit, fixed)) if dedicated or capped else possible
     if capacity < required:
         return {"requiredNights": required, "availableNights": capacity, "missingNights": required - capacity}
     return None
