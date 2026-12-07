@@ -183,3 +183,26 @@ def test_staffing_counts_female_charge_weekday_off():
     female = recommend(Roster(NOV, [charge] + ns, {}, rules(2, 2, 2), 10))
     male = recommend(Roster(NOV, [replace(charge, gender=Gender.MALE)] + ns, {}, rules(2, 2, 2), 10))
     assert female["demand"] == male["demand"] + 1
+
+
+def _night_counts(out, ns):
+    return {n.id: sum(out.cell(n.id, d) == N for d in DAYS) for n in ns}
+
+
+def test_generator_spreads_nights_evenly_including_new_nurses():
+    """12/1 시연: 누구는 나이트 10개, 신입 6명은 거의 0. 나이트를 할 수 있는 날에 비례한 몫 ±1로 나눈다"""
+    ns = [replace(nurse(i), duty_role=DutyRole.NEW if i % 4 == 0 else DutyRole.GENERAL) for i in range(1, 17)]
+    r = Roster(NOV, ns, {}, rules(4, 3, 2), 10)
+    counts = _night_counts(r.with_cells(generate(r, max_seconds=15)), ns)
+    assert max(counts.values()) - min(counts.values()) <= 2, counts
+    assert all(counts[n.id] > 0 for n in ns if n.duty_role == DutyRole.NEW), counts
+
+
+def test_greedy_gives_new_nurses_nights_too():
+    """대체 생성기(그리디)가 신입을 나이트 맨 뒤로 미뤄 신입만 0개가 되던 문제 (12/1 시연)"""
+    from app.domain import greedy
+    ns = [replace(nurse(i), duty_role=DutyRole.NEW if i % 4 == 0 else DutyRole.GENERAL) for i in range(1, 17)]
+    r = Roster(NOV, ns, {}, rules(4, 3, 2), 10)
+    counts = _night_counts(r.with_cells(greedy.generate(r)), ns)
+    assert all(counts[n.id] > 0 for n in ns if n.duty_role == DutyRole.NEW), counts
+    assert max(counts.values()) - min(counts.values()) <= 4, counts
