@@ -4,7 +4,9 @@ GEN-01 대체 생성기 (CP-SAT이 시간 안에 해를 못 찾을 때). 날짜 
 희망 오프는 후순위, 희망 근무는 해당 듀티에 우선 배정(소프트). 이전 달 말 근무(Roster.before)를 이어서 센다.
 휴직(ON_LEAVE) 간호사는 배정하지 않는다(O).
 """
-from app.domain.model import Cells, Duty, DutyRole, NurseStatus, Roster, StaffType
+from datetime import date, timedelta
+
+from app.domain.model import Cells, Duty, DutyRole, NurseInfo, NurseStatus, Roster, StaffType
 from app.domain.rule_engine import can_assign
 from app.domain.validator import coverage, off_target
 
@@ -38,15 +40,31 @@ def generate(r: Roster) -> Cells:
                 -(work_goal[n.id] - worked[n.id]),                # 목표 대비 근무 부족이 큰 사람 우선
                 worked[n.id],                                     # 근무 적은 사람 우선
             ))
-            for n in candidates:
-                if need <= 0:
-                    break
-                if not can_assign(cur, n, duty, d):
-                    continue
-                cells[n.id][d] = duty
-                need -= 1
-                worked[n.id] += 1
+            # 나이트 사이 휴무가 하루뿐인 N·휴무·N(NIGHT_GAP, SOFT)은 먼저 피하고, 그래도 인원이 모자라면 허용한다
+            avoid_gap = duty == Duty.N and r.rules.enabled("NIGHT_GAP")
+            for allow_gap in ((False, True) if avoid_gap else (True,)):
+                for n in candidates:
+                    if need <= 0:
+                        break
+                    if cells[n.id].get(d) is not None or not can_assign(cur, n, duty, d):
+                        continue
+                    if not allow_gap and _night_gap(cur, n, d):
+                        continue
+                    cells[n.id][d] = duty
+                    need -= 1
+                    worked[n.id] += 1
         for n in r.nurses:
             if n.affiliated(d):
                 cells[n.id].setdefault(d, Duty.O)
     return cells
+
+
+def _night_gap(r: Roster, n: NurseInfo, d: date) -> bool:
+    """d에 N을 넣으면 앞이나 뒤로 N·휴무 하루·N이 되는지 (NIGHT_GAP)"""
+    one = timedelta(days=1)
+
+    def rest(v):
+        return v is not None and not v.is_work
+
+    return ((rest(r.cell(n.id, d - one)) and r.cell(n.id, d - 2 * one) == Duty.N)
+            or (rest(r.cell(n.id, d + one)) and r.cell(n.id, d + 2 * one) == Duty.N))

@@ -23,7 +23,7 @@ SHORT_PRIORITY = {Duty.D: 1, Duty.E: 2, Duty.N: 3}  # 인원 부족 감점 배�
 NEW_ALONE_WEIGHT = 40_000  # 신입 혼자 야간보다 인원 부족(최대 COVERAGE_WEIGHT×3)으로 남기는 편이 낫다
 SOFTENED_WEIGHT = 500      # SOFT로 낮춘 하드 규칙
 # OFF 개수는 간호사 사이 가장 중요한 공정성 기준이라 하드 규칙 수준(1단계)으로 맞춘다
-WEIGHTS = {"WISH_OFF_IGNORED": 40, "MAX_MONTHLY_NIGHTS": 50, "OFF_TARGET": SOFTENED_WEIGHT, "NIGHT_OFF_DAY": 20,
+WEIGHTS = {"NIGHT_GAP": SOFTENED_WEIGHT, "WISH_OFF_IGNORED": 40, "MAX_MONTHLY_NIGHTS": 50, "OFF_TARGET": SOFTENED_WEIGHT, "NIGHT_OFF_DAY": 20,
            "WISH_DUTY_IGNORED": 20, "WEEKLY_REST": 15, "ISOLATED_SHIFT": 10, "SHIFT_BLOCK": 5,
            "PRECEPTOR_MISMATCH": 5, "SKILL_MIX": 5}
 SKILL_OUT_WEIGHT = 100  # 근무 평균 숙련도가 허용 범위를 벗어난 정도
@@ -263,6 +263,11 @@ class _Model:
             nn = [self.lit(n, d, Duty.N) for d in t[i - k + 1:i + 1]]
             for x in (Duty.D, Duty.E, Duty.ED):
                 self.forbid(nn + [self.lit(n, t[i + 1], x)], w)
+        # 나이트 사이 휴무가 하루뿐인 N·휴무·N (12/1 시연: N N N O N N N). 검증기는 SOFT 경고지만
+        # 자동 생성은 1단계에서 하드 규칙과 함께 맞춘다 (WEIGHTS: SOFTENED_WEIGHT). 병동이 HARD로 바꾸면 제약이 된다
+        w = self.weight("NIGHT_GAP")
+        for a, b, c in zip(t, t[1:], t[2:]):
+            self.forbid([self.lit(n, a, Duty.N), self.lit(n, b, REST), self.lit(n, c, Duty.N)], w)
         w = self.weight("PING_PONG")
         if w is not SKIP:
             # 한 번의 연속 근무 안에 D와 N이 함께 있으면 안 된다 (DDEEN, DDNN 등). 휴무 없이 D 다음 N까지의 구간을 막는다
