@@ -96,6 +96,8 @@ def test_head_can_confirm_exact_staffing_warnings_without_changing_coverage_rule
     err(h("POST", path + "/confirm", {**body, "acknowledgedStaffingViolationIds": staffing[1:]}), 409, "WARNINGS_CHANGED")
     confirmed = h.data("POST", path + "/confirm", {**body, "acknowledgedStaffingViolationIds": staffing})
     assert confirmed["status"] == "CONFIRMED"
+    link = h.data("POST", path + "/share-link", status=201)
+    assert Api().data("GET", f"/shared/schedules/{link['shareToken']}")["yearMonth"] == YM
     assert next(r for r in h.data("GET", "/wards/me/rules") if r["code"] == "COVERAGE")["severity"] == "HARD"
 
 

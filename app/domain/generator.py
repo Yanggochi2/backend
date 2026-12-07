@@ -28,6 +28,7 @@ WEIGHTS = {"NIGHT_GAP": SOFTENED_WEIGHT, "WISH_OFF_IGNORED": 40, "MAX_MONTHLY_NI
            "PRECEPTOR_MISMATCH": 5, "SKILL_MIX": 5}
 SKILL_OUT_WEIGHT = 100  # 근무 평균 숙련도가 허용 범위를 벗어난 정도
 FAIRNESS_WEIGHT = 10
+NIGHT_FAIRNESS_WEIGHT = 200
 # 날짜별 적정 인원(staffing.targets)에서 1명 벗어날 때마다. 1단계(SOFTENED_WEIGHT 이상)에서 맞춘다
 TARGET_WEIGHT = 1_000
 OFF_EXACT_WEIGHT = 30  # 허용 편차 안에서도 목표에 가깝게
@@ -465,8 +466,8 @@ class _Model:
                     c += sum(self.r.cell(n.id, d) == Duty.AL for d in ds)
                 self.m.Add(hi >= c)
                 self.m.Add(lo <= c)
-            # 야간 편차를 1단계부터 줄인다. 필요 인원 충족은 더 높은 우선순위를 갖는다.
-            weight = SOFTENED_WEIGHT if kind == Duty.N else 100 if kind == Duty.E else FAIRNESS_WEIGHT
+            # 인원·휴식 제약의 1차 배치를 찾은 뒤 야간 불균형을 우선 줄인다.
+            weight = NIGHT_FAIRNESS_WEIGHT if kind == Duty.N else 100 if kind == Duty.E else FAIRNESS_WEIGHT
             self.cost.append((weight, hi - lo))
 
     def hint(self, cells: Cells):

@@ -112,7 +112,7 @@ def start(db: Session, user_id: uuid.UUID, schedule_id: uuid.UUID, fixed: list[t
         short, daily = staffing.shortage(r), _daily_shortages(r)
         if short or daily:
             message = (f"간호사 약 {short['nursesNeeded']}명이 더 필요합니다" if short and not daily
-                       else "고정된 휴무·근무로 최소 인원을 채울 수 없는 날이 있습니다")
+                       else "현재 인원과 고정 근무로 최소 인원을 채울 수 없는 날이 있습니다")
             raise unprocessable("STAFFING_SHORTAGE", message, {**(short or {}), "dailyShortages": daily})
     # PostgreSQL의 행 잠금과 함께 SQLite에서도 한 요청만 상태를 전환할 수 있게 한다.
     updated = db.execute(update(Schedule).where(Schedule.id == s.id, Schedule.status == ScheduleStatus.DRAFT,
