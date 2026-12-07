@@ -2,7 +2,6 @@ from dataclasses import replace
 from datetime import date, timedelta
 
 from app.domain.generator import generate
-from app.domain.staffing import off_cut
 from app.domain.model import Duty, DutyRole, NurseInfo, NurseStatus, Preset, Roster, Rules, Severity
 from app.domain.validator import validate
 
@@ -30,7 +29,8 @@ def test_detects_hard_violations():
     ns = [nurse(1, DutyRole.CHARGE), nurse(2, DutyRole.NEW), nurse(3, status=NurseStatus.PREGNANT)]
     cells = {1: {START: Duty.N}, 2: {day(1): Duty.N}, 3: {START: Duty.N, day(1): Duty.N, day(2): Duty.D}}
     # 신입(2)은 같은 날 임신자(3)가 N에 있어 단독이 아님. 3번의 N N D는 역순환 (야간 휴식은 3일 연속부터)
-    assert ids(validate(Roster(OCT, ns, cells, rules, 0))) == {
+    quotas = {START: {"N": 2}, day(1): {"N": 2}, day(2): {"D": 1}}
+    assert ids(validate(Roster(OCT, ns, cells, rules, 0, daily_staffing=quotas))) == {
         "CHARGE_DAY_ONLY", "PREGNANT_NIGHT", "MAX_CONSECUTIVE_NIGHTS", "NIGHT_TO_DAY", "WEEKDAY_DAY_ONLY"}
     alone = Roster(OCT, [ns[1]], {2: {START: Duty.N}}, rules, 0)
     assert "NEW_NIGHT_ALONE" in ids(validate(alone))
@@ -64,11 +64,11 @@ def test_generator_keeps_fixed_cells_and_counts_them_toward_coverage():
     assert sum(1 for n in ns if cells[n.id].get(START) == Duty.N) == 2, "고정 셀 포함 필요 인원만큼만 배정"
 
 
-def test_coverage_allows_staff_above_minimum():
+def test_coverage_disallows_staff_above_quota():
     rules = isolated_rules(Preset.STANDARD, 1, 0, 0)
     ns = [nurse(1), nurse(2)]
     roster = Roster(OCT, ns, {1: {START: Duty.D}, 2: {START: Duty.D}}, rules, 15)
-    assert not any(v.rule_id == "COVERAGE" and v.date == START for v in validate(roster))
+    assert any(v.rule_id == "COVERAGE_EXCESS" and v.date == START and v.severity == Severity.HARD for v in validate(roster))
 
 
 def test_off_target_detects_both_excess_and_shortage():
@@ -90,11 +90,9 @@ def test_generator_distributes_off_within_target_tolerance():
     rules = Rules.preset(Preset.STANDARD, 2, 2, 1)
     roster = Roster(OCT, ns, {}, rules, 15)
     result = roster.with_cells(generate(roster))
-    assert not [v for v in validate(result) if v.rule_id == "COVERAGE"]
-    # 인력이 남아 날마다 적정 인원을 올림으로 고정하면 O를 덜 준다 (11/23). 덜 준 개수는 off_cut 범위, 사람마다 1개 차이
-    fewest, most = off_cut(roster)
+    assert not [v for v in validate(result) if v.rule_id in {"COVERAGE", "COVERAGE_EXCESS"}]
     offs = [sum(result.cell(n.id, d) == Duty.O for d in result.days()) for n in ns]
-    assert all(15 - most <= o <= 15 - fewest for o in offs), offs
+    assert all(o >= 15 for o in offs) and sum(offs) == 5 * len(result.days()), offs
 
 
 def test_consecutive_rules_span_month_boundary():

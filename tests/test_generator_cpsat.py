@@ -101,15 +101,77 @@ def test_shortage_empties_day_shift_first():
     assert sum(count[Duty.D]) == 240 - 180 and max(count[Duty.N]) == 3
 
 
-def test_one_conflicting_nurse_does_not_break_everyone_elses_off():
-    """한 사람의 고정 칸이 하드 규칙과 부딪쳐 해가 없어도, 나머지 간호사의 OFF 개수는 목표대로 맞춘다.
-    예전에는 바로 그리디로 넘어가 모두의 OFF가 벌어졌다 (11/17 미팅 'OFF 9/15/10')"""
+def test_one_conflicting_nurse_keeps_fixed_off_without_exceeding_quota():
+    """고정 OFF가 월 목표를 넘겨도 누구의 휴무를 덮어쓰거나 교대 정원을 올리지 않는다."""
     ns = [nurse(i) for i in range(1, 16)]
     # 1번에게 O 12개를 미리 넣어 OFF 목표(8)와 부딪치게 한다
     fixed = {1: {DAYS[i]: Duty.O for i in range(12)}}
     rules_ = rules(2, 2, 2, CHARGE_EVERY_SHIFT=None, SENIOR_EVERY_SHIFT=None)
     out, vs = run(Roster(NOV, ns, fixed, rules_, 8), seconds=10)
-    offs = {n.id: sum(out.cell(n.id, d) == Duty.O for d in DAYS) for n in ns}
-    assert all(offs[n.id] == 8 for n in ns[1:]), offs
-    # 남는 위반은 부딪친 1번에게만 생긴다 (어떤 규칙으로 어긋날지는 탐색 결과에 따라 다를 수 있다)
-    assert all(v.nurse_id == 1 for v in hard(vs)), hard(vs)
+    assert all(out.cell(1, d) == Duty.O for d in DAYS[:12])
+    assert all(out.cell(n.id, d) is not None for n in ns for d in DAYS)
+    assert not any(v.rule_id == "COVERAGE_EXCESS" for v in vs)
+
+
+def test_greedy_uses_off_for_staff_above_date_specific_quota():
+    from app.domain import greedy
+    from app.domain.validator import coverage
+
+    ns = [nurse(i) for i in range(1, 13)]
+    r = Roster(NOV, ns, {}, rules(2, 2, 1), 9, daily_staffing={DAYS[0]: {"D": 1, "E": 0}})
+    out = r.with_cells(greedy.generate(r))
+    for day in DAYS:
+        counts = coverage(out, day)
+        assert all(counts.get(duty, 0) == r.required(duty, day) for duty in (Duty.D, Duty.E, Duty.N))
+        assert counts[Duty.O] == len(ns) - sum(r.required(duty, day) for duty in (Duty.D, Duty.E, Duty.N))
+
+
+def test_day_quota_caps_weekday_only_staff_too():
+    from app.domain import greedy
+    from app.domain.validator import coverage
+
+    ns = [nurse(1, DutyRole.CHARGE), nurse(2, DutyRole.CHARGE)] + [nurse(i) for i in range(3, 9)]
+    zero_day = DAYS[1]
+    r = Roster(NOV, ns, {}, rules(1, 0, 0), 8, daily_staffing={zero_day: {"D": 0}})
+    for cells in (generate(r, max_seconds=4), greedy.generate(r)):
+        out = r.with_cells(cells)
+        assert all(coverage(out, day).get(Duty.D, 0) == r.required(Duty.D, day) for day in DAYS)
+        assert all(out.cell(n.id, zero_day) == Duty.O for n in ns)
+
+
+def test_greedy_fills_both_shift_minimums_before_surplus():
+    from app.domain import greedy
+    from app.domain.validator import coverage
+
+    ns = [nurse(i) if i < 3 else replace(nurse(i), affiliation_start=DAYS[1]) for i in range(1, 9)]
+    r = Roster(NOV, ns, {}, rules(1, 1, 0), 8)
+    out = r.with_cells(greedy.generate(r))
+    assert coverage(out, DAYS[0]) == {Duty.D: 1, Duty.E: 1}
+
+
+def test_greedy_surplus_does_not_remove_following_day_minimum():
+    from app.domain import greedy
+    from app.domain.validator import coverage
+
+    ns = [nurse(i) if i < 4 else replace(nurse(i), affiliation_start=DAYS[2]) for i in range(1, 9)]
+    fixed = {i: {DAYS[1]: Duty.AL} for i in (1, 2)}
+    settings = rules(1, 1, 0, MAX_CONSECUTIVE_WORK={"parameters": {"max": 1}})
+    r = Roster(NOV, ns, fixed, settings, 8, daily_staffing={DAYS[1]: {"E": 0}})
+    out = r.with_cells(greedy.generate(r))
+    assert out.cell(3, DAYS[0]) == Duty.O
+    assert coverage(out, DAYS[1])[Duty.D] == 1
+    assert all(out.cell(i, DAYS[1]) == Duty.AL for i in (1, 2))
+
+
+def test_fixed_excess_off_does_not_relax_other_nurses_off_limits():
+    affected, other = nurse(1), nurse(2)
+    fixed = {affected.id: {day: Duty.O for day in DAYS[:12]}}
+    r = Roster(NOV, [affected, other], fixed, rules(1, 1, 1), 8)
+    model = _Model(r)
+    model.build()
+    model.m.Add(model.count(affected, DAYS, Duty.O) >= 13)
+    solver = cp_model.CpSolver()
+    assert solver.Solve(model.m) == cp_model.OPTIMAL
+    assert solver.Value(model.count(other, DAYS, Duty.O)) == 8
+    model.m.Add(model.count(other, DAYS, Duty.O) >= 9)
+    assert solver.Solve(model.m) == cp_model.INFEASIBLE

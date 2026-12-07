@@ -35,6 +35,9 @@ def _generation_inputs(r: Roster, fixed: list[tuple[uuid.UUID, date]]) -> Roster
 
 
 def _excess_offs(r: Roster) -> list[dict]:
+    counts = {day: validator.coverage(r, day) for day in r.days()}
+    if validator.coverage_matches(r, counts):
+        return []
     result = []
     for nurse in r.nurses:
         if nurse.status == NurseStatus.ON_LEAVE:
@@ -88,7 +91,7 @@ def preflight(db: Session, user_id: uuid.UUID, schedule_id: uuid.UUID,
     s = schedules.find(db, m, schedule_id)
     r = _generation_inputs(schedules.roster(db, s), fixed)
     return {"baseVersion": s.version, "excessOffs": _excess_offs(r), "dailyShortages": _daily_shortages(r),
-            "nightShortage": staffing.night_shortage(r)}
+            "nightShortage": staffing.night_shortage(r), "fixedStaffingExcess": staffing.fixed_excess(r)}
 
 
 def start(db: Session, user_id: uuid.UUID, schedule_id: uuid.UUID, fixed: list[tuple[uuid.UUID, date]],
@@ -102,6 +105,14 @@ def start(db: Session, user_id: uuid.UUID, schedule_id: uuid.UUID, fixed: list[t
     if max_seconds is not None and not 1 <= max_seconds <= MAX_SECONDS:
         raise bad_request("VALIDATION_ERROR", f"maxSeconds는 1~{MAX_SECONDS}", "maxSeconds")
     r = _generation_inputs(schedules.roster(db, s), fixed)
+    if excess := staffing.fixed_excess(r):
+        first = excess[0]
+        raise unprocessable(
+            "FIXED_STAFFING_EXCESS",
+            f"{first['date']} {first['dutyCode']} 고정 근무 {first['assignedCount']}명이 정원 "
+            f"{first['requiredCount']}명을 넘습니다. 초과 근무를 OFF로 바꾸거나 해당 칸의 고정을 해제해 주세요.",
+            {"fixedStaffingExcess": excess},
+        )
     if convert:
         expected = {(x["nurseId"], date.fromisoformat(x["date"])) for x in _excess_offs(r)}
         if base_version is None or set(convert) != expected or len(convert) != len(expected):
@@ -237,6 +248,8 @@ def apply_partial(db: Session, user_id: uuid.UUID, job_id: uuid.UUID, base_versi
     cells: Cells = {}
     for n, d, x in job.partial_cells:
         cells.setdefault(uuid.UUID(n), {})[date.fromisoformat(d)] = Duty(x)
+    if staffing.fixed_excess(schedules.roster(db, s).with_cells(cells)):
+        raise conflict("VERSION_CONFLICT", "생성 결과가 현재 정원을 초과합니다. 최신 정원으로 다시 생성해 주세요.")
     schedules.replace_cells(db, s, cells)
     job.partial_cells = None  # 한 번만 반영
     audit.log(db, m.ward_id, user_id, "GENERATION_PARTIAL_APPLIED", "SCHEDULE", s.id, None, f"job:{job.id}")

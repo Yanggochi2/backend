@@ -30,8 +30,6 @@ SKILL_OUT_WEIGHT = 100  # 근무 평균 숙련도가 허용 범위를 벗어난 
 FAIRNESS_WEIGHT = 10
 NIGHT_FAIRNESS_WEIGHT = 200
 NIGHT_SHARE_WEIGHT = 100  # 사람별 나이트 몫(±1)에서 1개 벗어날 때마다
-# 날짜별 적정 인원(staffing.targets)에서 1명 벗어날 때마다. 1단계(SOFTENED_WEIGHT 이상)에서 맞춘다
-TARGET_WEIGHT = 1_000
 OFF_EXACT_WEIGHT = 30  # 허용 편차 안에서도 목표에 가깝게
 # "되도록 그대로 둘" 칸(prefer)을 바꿀 때 칸당 감점. 소프트 규칙보다 크고 인원 부족(COVERAGE_WEIGHT)보다 작다
 KEEP_WEIGHT = 2_000
@@ -111,7 +109,7 @@ def _solve(model: "_Model", start: Cells, deadline: float, total: float) -> Cell
             best = model.cells(solver)
             model.hint(best)
             if minimum:
-                # 2단계가 1단계 결과(하드·적정 인원)를 되돌리지 않게 묶는다
+                # 2단계가 1단계 결과(하드 규칙과 정원 미달)를 되돌리지 않게 묶는다
                 model.m.Add(objective <= round(solver.ObjectiveValue()))
     return best
 
@@ -147,8 +145,13 @@ class _Model:
         self.r, self.rules, self.m = r, r.rules, cp_model.CpModel()
         self.soften_hard = soften_hard  # True면 하드 규칙을 제약 대신 HARD_PENALTY 감점으로 둔다 (해가 없을 때)
         self.days = r.days()
-        # 적정 인원을 매일 같게 맞추느라 O를 덜 주는 개수 (최소, 최대). 덜 준 O는 다음 달로 이월
-        self.off_cut = staffing.off_cut(r)
+        self.staffing_surplus = staffing.recommend(r)["surplus"] > 0
+        self.weekday_quota_tight = any(
+            sum(n.staff_type == StaffType.NURSE and n.affiliated(d)
+                and (r.cell(n.id, d) == Duty.D or (n.weekday_only and n.status != NurseStatus.ON_LEAVE
+                                                   and r.cell(n.id, d) is None)) for n in r.nurses) > r.required(Duty.D, d)
+            for d in self.days if d.weekday() < 5 and d not in r.holidays
+        )
         self.timeline = [self.days[0] - timedelta(days=k) for k in range(LOOKBACK_DAYS, 0, -1)] + self.days
         self.cost: list = []  # (가중치, 선형식)
         self.free: dict = {}  # (간호사 id, 날짜) -> {Duty: BoolVar}
@@ -327,23 +330,30 @@ class _Model:
                      else self.rules.parameter("MAX_MONTHLY_NIGHTS", "max"))
             self.at_most(self.count(n, days, Duty.N), limit, w, len(days))
         if n.weekday_only and n.status != NurseStatus.ON_LEAVE:
-            # 수간호사·차지: O는 주말·공휴일 + (여성이면) 평일 하루. 평일 O가 목표를 넘지 않게 항상 막는다
+            # 수간호사·차지: 평일 D를 우선하되 D 정원을 넘는 인원은 OFF가 된다.
             rest = self.count(n, [d for d in days if n.affiliated(d)], Duty.O)
             target = off_target(r, n)
-            self.at_most(rest, target, self.weight("WEEKDAY_DAY_ONLY"), len(days))
+            weekday_weight = HARD_PENALTY if self.weekday_quota_tight else self.weight("WEEKDAY_DAY_ONLY")
+            self.at_most(rest, target, weekday_weight, len(days))
             if (w := self.weight("OFF_TARGET")) is not SKIP:
                 self.at_least(rest, target, w)
         elif n.status != NurseStatus.ON_LEAVE:
             # O는 기본 HARD·편차 0. 명시적으로 SOFT로 낮춘 경우에만 감점한다.
-            rest = self.count(n, [d for d in days if n.affiliated(d)], Duty.O)
+            affiliated = [d for d in days if n.affiliated(d)]
+            rest = self.count(n, affiliated, Duty.O)
             w = self.weight("OFF_TARGET")
             if w is not SKIP:
                 target, dev = off_target(r, n), self.rules.parameter("OFF_TARGET", "maxDeviation")
-                fewest, most = self.off_cut
-                self.at_least(rest, target - dev - most, w)
-                if fewest:  # 덜 주는 O를 고르게: 누구는 0개, 누구는 2개 덜 쉬지 않게 모두 최소 fewest개
-                    self.at_most(rest, target - fewest, SOFTENED_WEIGHT, len(days))
-                self.at_most(rest, target + dev, w, len(days))
+                self.at_least(rest, target - dev, w)
+                # 고정 OFF가 상한을 이미 넘으면 이 사람의 상한만 감점으로 바꿔 휴식 규칙과 다른 사람의 상한을 지킨다.
+                fixed_off = sum(r.cell(n.id, d) == Duty.O for d in affiliated)
+                limit = target + dev
+                off_weight = w
+                if w is None and self.staffing_surplus:
+                    off_weight = SOFTENED_WEIGHT
+                elif w is None and fixed_off > limit:
+                    off_weight = HARD_PENALTY
+                self.at_most(rest, limit, off_weight, len(days))
                 self.at_least(rest, target, OFF_EXACT_WEIGHT)
                 self.at_most(rest, target, OFF_EXACT_WEIGHT, len(days))
         w_nod, w_iso, w_blk = self.weight("NIGHT_OFF_DAY"), self.weight("ISOLATED_SHIFT"), self.weight("SHIFT_BLOCK")
@@ -406,8 +416,6 @@ class _Model:
         w_new = self.weight("NEW_NIGHT_ALONE", NEW_ALONE_WEIGHT)
         needs = {"CHARGE_EVERY_SHIFT": has_role(r, {DutyRole.CHARGE}), "SENIOR_EVERY_SHIFT": has_role(r, SENIOR_ROLES)}
         w_skill = self.weight("SKILL_MIX")
-        # 적정 인원: 인력이 남으면 필요 인원보다 많게, 날짜·D/E/N에 고르게 나눈 수 (staffing.targets)
-        goals = staffing.targets(r) if w is not SKIP else {}
         for d in self.days:
             on = [n for n in r.nurses if n.affiliated(d) and n.staff_type == StaffType.NURSE]
             for x in (Duty.D, Duty.E, Duty.N):
@@ -415,9 +423,9 @@ class _Model:
                 need = r.required(x, d)
                 # 인력이 모자라면 D부터 비우고 E, N 순서로 지킨다
                 self.at_least(assigned, need, w if w is SKIP else w * SHORT_PRIORITY[x])
-                if w is not SKIP:
-                    self.at_least(assigned, goals[d][x], TARGET_WEIGHT)
-                    self.at_most(assigned, goals[d][x], TARGET_WEIGHT, len(on))
+                # API는 정원을 넘는 고정 근무를 미리 거절한다. 직접 입력된 고정 칸도 생성기가 덮어쓰지 않는다.
+                fixed = sum(r.cell(n.id, d) == x for n in on)
+                self.at_most(assigned, max(need, fixed), None, len(on))
                 if w_skill is not SKIP and need > 0:
                     # 평균 숙련도를 목표에 가깝게: |Σ(숙련도 - 목표)| 감점, 허용 범위(±SKILL_TOLERANCE)를 벗어나면 크게
                     goal = r.rules.parameter("SKILL_MIX", "target")

@@ -27,10 +27,8 @@ def test_create_and_read():
     assert len(s["cells"]) == 6 * len({c["date"] for c in s["cells"]}) and all(c["editable"] for c in s["cells"])
     assert h.data("GET", f"/wards/me/schedules?yearMonth={YM}")["id"] == s["id"]
     cov = h.data("GET", f"/wards/me/schedules/{s['id']}/coverage")
-    # requiredCount: 적정 인원(6명이라 인력이 남아 최소 1명보다 많다), minimumCount: 병동 설정 최소 인원
     assert cov[0] == {"date": NEXT.isoformat(), "dutyCode": "D", "actualCount": 0,
-                      "requiredCount": cov[0]["requiredCount"], "minimumCount": 1, "status": "UNDER"}
-    assert cov[0]["requiredCount"] > 1
+                      "requiredCount": 1, "minimumCount": 1, "status": "UNDER"}
 
 
 def test_nurse_cannot_see_draft():

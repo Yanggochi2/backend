@@ -99,7 +99,7 @@ def add_nurses(h: Api, count: int, prefix="간호사", **fields) -> list[str]:
 
 def fill_rotation(h: Api, s: dict) -> dict:
     """
-    간호사 5명을 D,D,E,E,O,O,N,N,O,O 순환으로 2일씩 밀어 채운다 → 매일 D·E·N 1명씩, 하드 위반 없음.
+    일반 간호사는 D,D,E,E,O,O,N,N,O,O 순환으로 매일 교대별 1명씩 배정한다. 평일 D는 수간호사를 포함한다.
     같은 근무 2일 유지·야간 후 OFF·주별 연속 휴무도 지켜 소프트 위반이 생기지 않는다 (30일 달 기준 야간 6회).
     필요 인원 1/1/1 병동에서 자동 생성 없이 확정 가능한 근무표를 만들 때 쓴다
     """
@@ -109,8 +109,12 @@ def fill_rotation(h: Api, s: dict) -> dict:
     h.data("PATCH", f"/wards/me/rules/{off['id']}", {"enabled": False})
     holidays = set(s["holidays"])
     from datetime import date
+    weekdays = {d for d in days if date.fromisoformat(d).weekday() < 5 and d not in holidays}
+    for d in sorted(weekdays):
+        s = h.data("PUT", f"/wards/me/schedules/{s['id']}/daily-staffing/{d}",
+                   {"baseVersion": s["version"], "minimum": {"D": 2}})
     changes = [{"nurseId": n["id"], "date": d, "dutyCode":
-                ("O" if date.fromisoformat(d).weekday() >= 5 or d in holidays else "D")
+                ("D" if d in weekdays else "O")
                 if n["role"] == "HEAD_NURSE" else pattern[(2 * (i - 1) + j) % 10]}
                for i, n in enumerate(s["nurses"]) for j, d in enumerate(days)]
     h.data("PATCH", f"/wards/me/schedules/{s['id']}/cells", {"baseVersion": s["version"], "changes": changes})
