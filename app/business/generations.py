@@ -92,10 +92,14 @@ def preflight(db: Session, user_id: uuid.UUID, schedule_id: uuid.UUID,
     s = schedules.find(db, m, schedule_id)
     r = _generation_inputs(schedules.roster(db, s), fixed)
     groups = _off_review(r)
+    recommendation = staffing.recommend(r)
+    surplus = {"estimatedExcessOffs": recommendation["surplus"], "current": recommendation["current"],
+               "recommended": recommendation["surplusRecommended"]} if recommendation["surplus"] > 0 else None
     legacy = [{"nurseId": g["nurseId"], "name": g["name"], "date": day}
               for g in groups for day in g["dates"][-g["excessCount"]:]]
     return {"baseVersion": s.version, "excessOffGroups": groups, "excessOffs": legacy, "dailyShortages": _daily_shortages(r),
-            "nightShortage": staffing.night_shortage(r), "fixedStaffingExcess": staffing.fixed_excess(r)}
+            "nightShortage": staffing.night_shortage(r), "fixedStaffingExcess": staffing.fixed_excess(r),
+            "staffingSurplus": surplus}
 
 
 def start(db: Session, user_id: uuid.UUID, schedule_id: uuid.UUID, fixed: list[tuple[uuid.UUID, date]],

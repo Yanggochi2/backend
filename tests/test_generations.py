@@ -189,6 +189,14 @@ def test_staffing_quota_assigns_surplus_to_off_and_can_confirm():
     path = f"/wards/me/schedules/{s['id']}"
     special = NEXT.replace(day=12).isoformat()
     h.data("PUT", path + f"/daily-staffing/{special}", {"baseVersion": s["version"], "minimum": {"D": 1, "E": 0}})
+    preview = h.data("POST", path + "/generation-preflight", {})
+    recommendation = h.data("GET", path + "/staffing-recommendation")
+    assert preview["excessOffGroups"] == []
+    assert preview["staffingSurplus"] == {
+        "estimatedExcessOffs": recommendation["surplus"], "current": recommendation["current"],
+        "recommended": recommendation["surplusRecommended"],
+    }
+    assert preview["staffingSurplus"]["estimatedExcessOffs"] > 0
     job = h.generation(path + "/generations", {"maxSeconds": 15})
     assert job["status"] == "SUCCEEDED"
     s = h.data("GET", path)

@@ -7,7 +7,7 @@ from ortools.sat.python import cp_model
 from app.domain import greedy, staffing
 from app.domain.generator import _Model, generate
 from app.domain.model import Duty, DutyRole, NurseInfo, NurseStatus, Preset, Roster, Rules, RuleSetting, Severity
-from app.domain.validator import validate
+from app.domain.validator import unused_offs, validate
 
 NOV = date(2026, 11, 1)
 DAYS = [NOV + timedelta(days=i) for i in range(30)]
@@ -88,6 +88,18 @@ def test_pregnancy_protection_remains_hard_in_cpsat_fallback():
     model._nurse_hard(n)
     model.m.Add(model.lit(n, DAYS[0], Duty.N) == 1)
     assert cp_model.CpSolver().Solve(model.m) == cp_model.INFEASIBLE
+
+
+def test_locked_leave_can_use_existing_off_carry_to_fill_staffing():
+    ns = [nurse(1), nurse(2)]
+    fixed = {1: {**dict.fromkeys(DAYS[:5], Duty.AL), DAYS[15]: Duty.O},
+             2: {DAYS[9]: Duty.O}}
+    r = Roster(NOV, ns, fixed, rules(1, 0, 0), 15)
+    assert staffing.recommend(r)["surplus"] == -5
+    result, violations = run(r, seconds=4)
+    assert hard(violations) == []
+    assert sum(unused_offs(result).values()) == 5
+    assert all(result.cell(n, day) == duty for n, row in fixed.items() for day, duty in row.items())
 
 
 def test_small_ward_keeps_every_hard_rule():
