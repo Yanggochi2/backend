@@ -126,3 +126,17 @@ def test_greedy_fallback_fills_daily_targets_not_just_minimum():
     out = r.with_cells(greedy.generate(r))
     met = [d for d in DAYS if all(coverage(out, d).get(x, 0) >= goals[d][x] for x in goals[d])]
     assert len(met) >= 20, len(met)
+
+
+def test_fixed_excess_off_does_not_relax_other_nurses_off_limits():
+    affected, other = nurse(1), nurse(2)
+    fixed = {affected.id: {day: Duty.O for day in DAYS[:12]}}
+    r = Roster(NOV, [affected, other], fixed, rules(0, 0, 0), 8)
+    model = _Model(r)
+    model.build()
+    model.m.Add(model.count(affected, DAYS, Duty.O) >= 13)
+    solver = cp_model.CpSolver()
+    assert solver.Solve(model.m) == cp_model.OPTIMAL
+    assert solver.Value(model.count(other, DAYS, Duty.O)) == 8
+    model.m.Add(model.count(other, DAYS, Duty.O) >= 9)
+    assert solver.Solve(model.m) == cp_model.INFEASIBLE

@@ -335,15 +335,20 @@ class _Model:
                 self.at_least(rest, target, w)
         elif n.status != NurseStatus.ON_LEAVE:
             # O는 기본 HARD·편차 0. 명시적으로 SOFT로 낮춘 경우에만 감점한다.
-            rest = self.count(n, [d for d in days if n.affiliated(d)], Duty.O)
+            affiliated = [d for d in days if n.affiliated(d)]
+            rest = self.count(n, affiliated, Duty.O)
             w = self.weight("OFF_TARGET")
             if w is not SKIP:
                 target, dev = off_target(r, n), self.rules.parameter("OFF_TARGET", "maxDeviation")
                 fewest, most = self.off_cut
                 self.at_least(rest, target - dev - most, w)
+                # 고정 OFF가 상한을 이미 넘으면 이 사람의 상한만 감점으로 바꿔 휴식 규칙과 다른 사람의 상한을 지킨다.
+                fixed_off = sum(r.cell(n.id, d) == Duty.O for d in affiliated)
+                limit = target + dev
+                off_weight = HARD_PENALTY if w is None and fixed_off > limit else w
                 if fewest:  # 덜 주는 O를 고르게: 누구는 0개, 누구는 2개 덜 쉬지 않게 모두 최소 fewest개
                     self.at_most(rest, target - fewest, SOFTENED_WEIGHT, len(days))
-                self.at_most(rest, target + dev, w, len(days))
+                self.at_most(rest, limit, off_weight, len(days))
                 self.at_least(rest, target, OFF_EXACT_WEIGHT)
                 self.at_most(rest, target, OFF_EXACT_WEIGHT, len(days))
         w_nod, w_iso, w_blk = self.weight("NIGHT_OFF_DAY"), self.weight("ISOLATED_SHIFT"), self.weight("SHIFT_BLOCK")

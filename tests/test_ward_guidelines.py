@@ -206,3 +206,16 @@ def test_greedy_gives_new_nurses_nights_too():
     counts = _night_counts(r.with_cells(greedy.generate(r)), ns)
     assert all(counts[n.id] > 0 for n in ns if n.duty_role == DutyRole.NEW), counts
     assert max(counts.values()) - min(counts.values()) <= 4, counts
+
+
+@pytest.mark.parametrize("fixed_support", [False, True])
+def test_greedy_preserves_a_night_slot_for_new_nurse(fixed_support):
+    from app.domain import greedy
+
+    nurses = [replace(nurse(1), status=NurseStatus.PREGNANT), replace(nurse(2), duty_role=DutyRole.NEW),
+              nurse(3), nurse(4)]
+    fixed = {3: {DAYS[0]: N}} if fixed_support else {}
+    r = Roster(NOV, nurses, fixed, rules(0, 0, 2), 10)
+    result = r.with_cells(greedy.generate(r))
+    assert result.cell(3, DAYS[0]) == N
+    assert result.cell(2, DAYS[0]) == N

@@ -48,16 +48,11 @@ def generate(r: Roster) -> Cells:
                 -(work_goal[n.id] - worked[n.id]),                # 목표 대비 근무 부족이 큰 사람 우선
                 worked[n.id],                                     # 근무 적은 사람 우선
             ))
-            if duty == Duty.N and r.rules.enabled("NEW_NIGHT_ALONE"):
-                # 신입은 그날 나이트에 경력자가 있어야 들어갈 수 있다. 나이트를 적게 받은 순으로 세우면 신입이 앞에 서서
-                # 경력자가 들어오기 전에 건너뛰어지고, 경력자가 자리를 다 채워 신입만 나이트가 0이 된다. 경력자를 먼저 세운다
-                k = r.rules.parameter("NEW_NIGHT_ALONE", "minExperienced")
-                veterans = [n for n in candidates if n.duty_role != DutyRole.NEW][:k]
-                candidates = veterans + [n for n in candidates if n not in veterans]
             # 나이트 사이 휴무가 하루뿐인 N·휴무·N(NIGHT_GAP, SOFT)은 먼저 피하고, 그래도 인원이 모자라면 허용한다
             avoid_gap = duty == Duty.N and r.rules.enabled("NIGHT_GAP")
             for allow_gap in ((False, True) if avoid_gap else (True,)):
-                for n in candidates:
+                ordered = _night_support_first(cur, candidates, d, allow_gap) if duty == Duty.N and need > 0 else candidates
+                for n in ordered:
                     if need <= 0:
                         break
                     if cells[n.id].get(d) is not None or not can_assign(cur, n, duty, d):
@@ -72,6 +67,25 @@ def generate(r: Roster) -> Cells:
             if n.affiliated(d):
                 cells[n.id].setdefault(d, Duty.O)
     return cells
+
+
+def _night_support_first(r: Roster, candidates: list[NurseInfo], d: date, allow_gap: bool) -> list[NurseInfo]:
+    if not r.rules.enabled("NEW_NIGHT_ALONE"):
+        return candidates
+    existing = sum(n.staff_type == StaffType.NURSE and n.duty_role != DutyRole.NEW and n.affiliated(d)
+                   and r.cell(n.id, d) == Duty.N for n in r.nurses)
+    needed = r.rules.parameter("NEW_NIGHT_ALONE", "minExperienced") - existing
+    if needed <= 0:
+        return candidates
+    # 실제로 배정할 수 있는 경력자를 먼저 세워야 신입을 건너뛰지 않는다.
+    support = []
+    for nurse in candidates:
+        if (nurse.duty_role != DutyRole.NEW and r.cell(nurse.id, d) is None
+                and (allow_gap or not _night_gap(r, nurse, d)) and can_assign(r, nurse, Duty.N, d)):
+            support.append(nurse)
+            if len(support) == needed:
+                break
+    return support + [n for n in candidates if n not in support]
 
 
 def _night_gap(r: Roster, n: NurseInfo, d: date) -> bool:
