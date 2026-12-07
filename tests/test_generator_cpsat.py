@@ -41,10 +41,12 @@ def seq(out, nurse_id):
 
 def test_night_fairness_weights_midmonth_and_fixed_leave_by_opportunities():
     ns = [nurse(1), replace(nurse(2), affiliation_start=DAYS[15]), nurse(3), nurse(4, DutyRole.NIGHT_ONLY)]
-    fixed = {3: {day: Duty.AL for day in DAYS[:15]}}
-    r = Roster(NOV, ns, fixed, rules(0, 0, 1), 0)
+    fixed = {3: {day: Duty.AL for day in DAYS[:15]}, 4: {day: Duty.AL for day in DAYS[:22]}}
+    # 필요 야간 20회 중 야간 전담이 맡는 8회를 제외한 12회를 일반 교대에 배분한다.
+    daily = {day: {"N": 0} for day in DAYS[20:]}
+    r = Roster(NOV, ns, fixed, rules(0, 0, 1), 0, daily_staffing=daily)
     model = _Model(r)
-    model._night_fairness()
+    model._night_share()
     regular = [model.count(n, DAYS, Duty.N) for n in ns[:3]]
     model.m.Add(sum(regular) == 12)
     model.m.Add(model.count(ns[3], DAYS, Duty.N) == 8)

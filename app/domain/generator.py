@@ -29,7 +29,7 @@ WEIGHTS = {"NIGHT_GAP": SOFTENED_WEIGHT, "WISH_OFF_IGNORED": 40, "MAX_MONTHLY_NI
 SKILL_OUT_WEIGHT = 100  # 근무 평균 숙련도가 허용 범위를 벗어난 정도
 FAIRNESS_WEIGHT = 10
 NIGHT_FAIRNESS_WEIGHT = 200
-NIGHT_FAIRNESS_SCALE = 4  # 야간 1회 차이를 0.25회 단위로 비교한다
+NIGHT_SHARE_WEIGHT = 100  # 사람별 나이트 몫(±1)에서 1개 벗어날 때마다
 # 날짜별 적정 인원(staffing.targets)에서 1명 벗어날 때마다. 1단계(SOFTENED_WEIGHT 이상)에서 맞춘다
 TARGET_WEIGHT = 1_000
 OFF_EXACT_WEIGHT = 30  # 허용 편차 안에서도 목표에 가깝게
@@ -455,8 +455,9 @@ class _Model:
                 and n.status != NurseStatus.ON_LEAVE and not n.weekday_only]
         shift = [n for n in full if n.duty_role != DutyRole.NIGHT_ONLY]
         weekend = [d for d in days if d.weekday() >= 5]
-        self._night_fairness()
-        for group, ds, kind in ((shift, days, Duty.E), (shift, weekend, WORK), (shift, days, WORK)):
+        night_ok = [n for n in shift if n.status != NurseStatus.PREGNANT and n.duty_role != DutyRole.CHARGE]
+        # 나이트 전담·차지는 일반 교대 간호사의 횟수 비교에서 제외한다.
+        for group, ds, kind in ((night_ok, days, Duty.N), (shift, days, Duty.E), (shift, weekend, WORK), (shift, days, WORK)):
             if len(group) < 2:
                 continue
             hi, lo = self.m.NewIntVar(0, len(ds), ""), self.m.NewIntVar(0, len(ds), "")
@@ -466,41 +467,38 @@ class _Model:
                     c += sum(self.r.cell(n.id, d) == Duty.AL for d in ds)
                 self.m.Add(hi >= c)
                 self.m.Add(lo <= c)
-            self.cost.append((100 if kind == Duty.E else FAIRNESS_WEIGHT, hi - lo))
+            # 인원·휴식 제약의 1차 배치를 찾은 뒤 야간 불균형을 우선 줄인다.
+            weight = NIGHT_FAIRNESS_WEIGHT if kind == Duty.N else 100 if kind == Duty.E else FAIRNESS_WEIGHT
+            self.cost.append((weight, hi - lo))
+        self._night_share()
 
-    def _night_fairness(self):
-        """일반 교대 간호사의 가능한 일수에 비례해 야간을 배분한다."""
-        nights = []
-        for nurse in self.r.nurses:
-            if nurse.duty_role == DutyRole.NIGHT_ONLY:
-                continue
-            possible = staffing.night_opportunities(self.r, nurse, self.days)
-            if possible:
-                nights.append((possible, self.count(nurse, self.days, Duty.N)))
-        if len(nights) < 2:
+    def _night_share(self):
+        """나이트를 사람마다 '나이트를 할 수 있는 날'에 비례한 몫 ±1 안으로 (12/1 시연: 10개 받는 사람과 거의 0개인 사람).
+        hi-lo만 줄이면 오프를 몰아 쓴 한 사람이 최솟값을 붙잡아 나머지끼리 고르게 맞출 이유가 사라진다.
+        몫 = (그 달 필요 N 합 − 나이트 전담 몫) × 내 가능 일수 ÷ 모두의 가능 일수. 중간에 들어온 사람도 가능 일수만큼"""
+        r, days = self.r, self.days
+        able = [n for n in r.nurses if n.staff_type == StaffType.NURSE and not n.weekday_only
+                and n.status not in (NurseStatus.ON_LEAVE, NurseStatus.PREGNANT)
+                and n.duty_role not in (DutyRole.NIGHT_ONLY, DutyRole.CHARGE)]
+        if len(able) < 2 or not any(r.required(Duty.N, d) for d in days):
             return
-        first = min(possible for possible, _ in nights)
-        last = max(possible for possible, _ in nights)
-        if last - first <= 1:
-            # 후보 일이 하루 차이 나는 그룹은 야간 1회 단위의 기존 편차를 비교한다.
-            hi, lo = self.m.NewIntVar(0, len(self.days), ""), self.m.NewIntVar(0, len(self.days), "")
-            for _, count in nights:
-                self.m.Add(hi >= count)
-                self.m.Add(lo <= count)
-            self.cost.append((NIGHT_FAIRNESS_WEIGHT, hi - lo))
+
+        def avail(n):
+            return sum(1 for d in days if n.affiliated(d)
+                       and (Duty.N in self.free.get((n.id, d), {}) or self.const(n, d) == Duty.N))
+
+        night_only = [n for n in r.nurses if n.duty_role == DutyRole.NIGHT_ONLY and n.status != NurseStatus.ON_LEAVE]
+        reserved = sum(min(avail(n), sum(n.affiliated(d) for d in days) - off_target(r, n)) for n in night_only)
+        total = max(0, sum(r.required(Duty.N, d) for d in days) - reserved)  # 날짜별 최소 인원 반영 (#120)
+        room = {n.id: avail(n) for n in able}
+        whole = sum(room.values())
+        if not whole:
             return
-        opportunities = sum(possible for possible, _ in nights)
-        assigned = self.m.NewIntVar(0, opportunities, "regular_night_assignments")
-        self.m.Add(assigned == sum(count for _, count in nights))
-        bound = len(self.days) * NIGHT_FAIRNESS_SCALE
-        highest = self.m.NewIntVar(-bound, bound, "highest_night_deviation")
-        lowest = self.m.NewIntVar(-bound, bound, "lowest_night_deviation")
-        for possible, count in nights:
-            # 개인 배정에서 후보 일수에 비례한 몫을 뺀 편차를 비교한다.
-            diff = NIGHT_FAIRNESS_SCALE * (opportunities * count - possible * assigned)
-            self.m.Add(opportunities * highest >= diff)
-            self.m.Add(opportunities * lowest <= diff)
-        self.cost.append((NIGHT_FAIRNESS_WEIGHT // NIGHT_FAIRNESS_SCALE, highest - lowest))
+        for n in able:
+            share = total * room[n.id] / whole
+            c = self.count(n, days, Duty.N)
+            self.at_least(c, int(share), NIGHT_SHARE_WEIGHT)
+            self.at_most(c, -int(-share // 1), NIGHT_SHARE_WEIGHT, len(days))
 
     def hint(self, cells: Cells):
         self.m.ClearHints()
