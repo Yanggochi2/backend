@@ -101,6 +101,29 @@ def test_head_can_confirm_exact_staffing_warnings_without_changing_coverage_rule
     assert next(r for r in h.data("GET", "/wards/me/rules") if r["code"] == "COVERAGE")["severity"] == "HARD"
 
 
+def test_head_can_confirm_off_over_warning_too():
+    """한 사람이 오프를 몰아 쓰면 OFF 목표를 정확히 맞출 수 없다. OFF 과다는 인원 미달처럼 확인 후 확정한다 (12/7)"""
+    h = ward_head(1, 0, 0)
+    nurse = add_nurses(h, 1)[0]
+    s = h.data("POST", "/wards/me/schedules", {"yearMonth": YM})
+    path = f"/wards/me/schedules/{s['id']}"
+    days = sorted({c["date"] for c in s["cells"]})
+    s = h.data("PATCH", path + "/cells", {"baseVersion": s["version"],
+                                          "changes": [{"nurseId": nurse, "date": d, "dutyCode": "O"} for d in days]})
+    version = s["version"] if "version" in s else s["schedule"]["version"]
+    vs = h("GET", path + "/violations?size=100").json()["data"]
+    over = [v["id"] for v in vs if v["ruleCode"] == "OFF_TARGET" and v["severity"] == "HARD"]
+    staffing = [v["id"] for v in vs if v["ruleCode"] == "COVERAGE" and v["severity"] == "HARD"]
+    assert len(over) == 1 and staffing, vs
+    assert {v["ruleCode"] for v in vs if v["severity"] == "HARD"} == {"OFF_TARGET", "COVERAGE"}
+    body = {"baseVersion": version, "acknowledgedSoftViolationIds": [v["id"] for v in vs if v["severity"] == "SOFT"]}
+    err(h("POST", path + "/confirm", body), 409, "HARD_VIOLATIONS_EXIST")
+    # 인원 미달만 확인하고 OFF 과다를 빠뜨리면 다시 확인하게 한다
+    err(h("POST", path + "/confirm", {**body, "acknowledgedStaffingViolationIds": staffing}), 409, "WARNINGS_CHANGED")
+    confirmed = h.data("POST", path + "/confirm", {**body, "acknowledgedStaffingViolationIds": staffing + over})
+    assert confirmed["status"] == "CONFIRMED"
+
+
 def test_no_solution_partial_result_and_relaxation():
     h = ward_head(3, 3, 3)  # 수간호사 1명뿐
     s = h.data("POST", "/wards/me/schedules", {"yearMonth": YM})

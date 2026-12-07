@@ -161,6 +161,7 @@ class ForceOffPatch(Body):
 
 class Confirm(Body):
     acknowledged_soft_violation_ids: list[uuid.UUID] = []
+    # 확정 창에서 확인한 인원 미달(COVERAGE)·OFF 과다(OFF_TARGET) 하드 위반 id 전부 (schedules.ACKNOWLEDGEABLE)
     acknowledged_staffing_violation_ids: list[uuid.UUID] = []
     base_version: int | None = None
 

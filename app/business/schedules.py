@@ -172,9 +172,15 @@ def violations(db: Session, user_id: uuid.UUID, schedule_id: uuid.UUID, severity
     return page(vs[page_no * size:(page_no + 1) * size], page_no, size, len(vs))
 
 
+# 확정 창에서 수간호사가 확인하면 넘어갈 수 있는 하드 위반.
+# COVERAGE: 인원 미달 (#120). OFF_TARGET: OFF 과다 — OFF 부족은 다음 달로 이월돼 늘 SOFT라, HARD로 남는 건 과다뿐이다.
+# 한 사람이 보름씩 오프를 몰아 신청하면 연속 근무 상한 때문에 목표를 정확히 맞추는 해가 없다 (12/7 시연 준비)
+ACKNOWLEDGEABLE = ("COVERAGE", "OFF_TARGET")
+
+
 def confirm(db: Session, user_id: uuid.UUID, schedule_id: uuid.UUID, acknowledged: set[uuid.UUID],
             base_version: int | None = None, staffing_ack: set[uuid.UUID] | None = None) -> dict:
-    """현재 버전의 인원 미달 경고는 수간호사 확인을 받아 확정할 수 있다."""
+    """현재 버전의 인원 미달·OFF 과다 경고는 수간호사 확인을 받아 확정할 수 있다 (ACKNOWLEDGEABLE)."""
     m = members.require_head(db, user_id)
     s = find(db, m, schedule_id)
     lock_row(db, s)
@@ -190,9 +196,9 @@ def confirm(db: Session, user_id: uuid.UUID, schedule_id: uuid.UUID, acknowledge
         raise conflict("PENDING_REQUESTS_EXIST", f"처리하지 않은 신청 {len(pending)}건이 있습니다", pending)
     r = roster(db, s, lock_previous=True)
     vs = check(db, s, r)
-    staffing_ids = {v["id"] for v in vs if v["severity"] == Severity.HARD and v["ruleCode"] == "COVERAGE"}
-    if staffing_ack and (base_version is None or staffing_ack != staffing_ids):
-        raise conflict("WARNINGS_CHANGED", "인원 부족 경고가 바뀌었습니다. 확정 창을 다시 열어 주세요")
+    ack_ids = {v["id"] for v in vs if v["severity"] == Severity.HARD and v["ruleCode"] in ACKNOWLEDGEABLE}
+    if staffing_ack and (base_version is None or staffing_ack != ack_ids):
+        raise conflict("WARNINGS_CHANGED", "인원 부족·OFF 과다 경고가 바뀌었습니다. 확정 창을 다시 열어 주세요")
     hard = [v for v in vs if v["severity"] == Severity.HARD and v["id"] not in (staffing_ack or ())]
     if hard:
         raise conflict("HARD_VIOLATIONS_EXIST", f"하드 위반 {len(hard)}건이 있어 확정할 수 없습니다", hard)
@@ -209,8 +215,9 @@ def confirm(db: Session, user_id: uuid.UUID, schedule_id: uuid.UUID, acknowledge
         o.status = ScheduleStatus.ARCHIVED
     db.flush()
     if staffing_ack:
+        off_over = sum(1 for v in vs if v["id"] in staffing_ack and v["ruleCode"] == "OFF_TARGET")
         audit.log(db, m.ward_id, user_id, "STAFFING_SHORTAGE_ACKNOWLEDGED", "SCHEDULE", s.id, None,
-                  {"version": base_version, "warnings": len(staffing_ack)})
+                  {"version": base_version, "warnings": len(staffing_ack), "offOver": off_over})
     audit.log(db, m.ward_id, user_id, "SCHEDULE_CONFIRMED", "SCHEDULE", s.id, "DRAFT", f"CONFIRMED soft={len(vs)}")
     again = s.confirm_count > 1
     notifications.notify_ward(db, m.ward_id, NotificationType.SCHEDULE_CONFIRMED, f"{s.year_month} 근무표 확정",
