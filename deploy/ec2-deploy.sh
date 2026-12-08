@@ -93,7 +93,8 @@ if [[ "$previous_revision" == "$revision" ]] && healthy "$previous_image"; then
 fi
 
 mkdir "$work/source"
-git -C "$repo" archive "$revision" | tar -x -C "$work/source"
+# Keep Git file modes so the non-root Docker user can read sources even with umask 077.
+git -C "$repo" archive "$revision" | tar -xp -C "$work/source"
 timeout 900 docker build --label "org.opencontainers.image.revision=$revision" -t "$image" "$work/source"
 new_image=$(docker image inspect --format '{{.Id}}' "$image")
 require_current_main
