@@ -31,6 +31,8 @@ docker compose up --build -d
 
 `POSTGRES_DB`, `POSTGRES_USER`, `POSTGRES_PASSWORD`, `API_PORT`는 `.env.example`을 참고한다.
 
+운영 EC2 자동 배포는 [GitHub Actions 배포 설정](docs/ec2-deploy.md)을 참고한다.
+
 ## 현재 기능
 
 - 수간호사 계정: 회원가입·로그인·세션 갱신·로그아웃을 제공하고 HttpOnly 쿠키와 CSRF 토큰으로 보호한다.
