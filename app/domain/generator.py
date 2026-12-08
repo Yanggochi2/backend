@@ -94,10 +94,15 @@ def _solve(model: "_Model", start: Cells, deadline: float, total: float) -> Cell
     solver.parameters.num_workers = 8
     solver.parameters.random_seed = 0
     best = None
-    for minimum, limit in ((SOFTENED_WEIGHT, total * 0.3), (0, None)):
+    # 고정 휴무가 많으면 정원과 신입 지원 인원을 먼저 맞춘 해를 확보한다.
+    # 이때 OFF·교대별 편중을 같이 최적화하면 정원이 모자란 해에서 탐색 시간이 끝날 수 있다.
+    first_minimum = COVERAGE_WEIGHT if model.has_fixed_absence else SOFTENED_WEIGHT
+    first_share = 0.45 if model.has_fixed_absence else 0.3
+    for minimum, limit in ((first_minimum, total * first_share), (0, None)):
         priority_cost = sum(w * e for w, e in model.cost if w >= minimum)
         # 교대에 한 숙련도만 몰린 초기 해는 나중에 바꾸기 어려워, 허용 범위를 벗어나는 팀은 먼저 줄인다.
-        model.m.Minimize(priority_cost + SKILL_OUT_WEIGHT * sum(model.skill_outliers))
+        skill_cost = SKILL_OUT_WEIGHT * sum(model.skill_outliers) if minimum < COVERAGE_WEIGHT else 0
+        model.m.Minimize(priority_cost + skill_cost)
         # 1단계가 일찍 끝나면 남은 시간을 모두 2단계에 쓴다
         remaining = deadline - time.monotonic()
         if remaining <= 0:
@@ -147,7 +152,8 @@ class _Model:
         self.r, self.rules, self.m = r, r.rules, cp_model.CpModel()
         self.soften_hard = soften_hard  # True면 하드 규칙을 제약 대신 HARD_PENALTY 감점으로 둔다 (해가 없을 때)
         self.days = r.days()
-        self.staffing_surplus = staffing.recommend(r)["surplus"] > 0
+        self.staffing_balance = staffing.recommend(r)["surplus"]
+        self.has_fixed_absence = any(duty in (Duty.O, Duty.AL) for row in r.cells.values() for duty in row.values())
         self.weekday_quota_tight = any(
             sum(n.staff_type == StaffType.NURSE and n.affiliated(d)
                 and (r.cell(n.id, d) == Duty.D or (n.weekday_only and n.status != NurseStatus.ON_LEAVE
@@ -357,12 +363,16 @@ class _Model:
             w = self.weight("OFF_TARGET")
             if w is not SKIP:
                 target, dev = off_target(r, n), self.rules.parameter("OFF_TARGET", "maxDeviation")
-                self.at_least(rest, target - dev, w)
+                # 목표만큼 O를 모두 쓰면 정원을 채울 수 없는 달은 미사용분을 이월한다.
+                # 연속 근무·야간 회복 제약은 그대로 두고 월 O 목표의 하한만 감점으로 둔다.
+                can_carry_off = self.has_fixed_absence and self.staffing_balance < 0
+                lower_weight = SOFTENED_WEIGHT if w is None and can_carry_off else w
+                self.at_least(rest, target - dev, lower_weight)
                 # 고정 OFF가 상한을 이미 넘으면 이 사람의 상한만 감점으로 바꿔 휴식 규칙과 다른 사람의 상한을 지킨다.
                 fixed_off = sum(r.cell(n.id, d) == Duty.O for d in affiliated)
                 limit = target + dev
                 off_weight = w
-                if w is None and self.staffing_surplus:
+                if w is None and self.staffing_balance > 0:
                     off_weight = SOFTENED_WEIGHT
                 elif w is None and fixed_off > limit:
                     off_weight = HARD_PENALTY
