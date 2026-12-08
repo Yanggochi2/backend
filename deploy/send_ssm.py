@@ -29,9 +29,9 @@ def main() -> int:
         raise SystemExit("GITHUB_SHA must be a full commit SHA.")
 
     script = Path(__file__).with_name("ec2-deploy.sh").read_text()
-    command = shlex.join(["bash", "-s", "--", revision, directory])
+    command = shlex.join(["bash", "-c", script, "ottugi-ec2-deploy", revision, directory])
     parameters = json.dumps({
-        "commands": [f"{command} <<'OTTUGI_SSM_DEPLOY_SCRIPT'\n{script}\nOTTUGI_SSM_DEPLOY_SCRIPT"],
+        "commands": [command],
         "executionTimeout": [str(EXECUTION_TIMEOUT)],
     })
     sent = aws("send-command", "--document-name", "AWS-RunShellScript", "--instance-ids", instance,

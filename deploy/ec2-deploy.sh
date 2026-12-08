@@ -92,6 +92,8 @@ if [[ "$previous_revision" == "$revision" ]] && healthy "$previous_image"; then
   exit 0
 fi
 
+# Keep the running image available even if a rebuild replaces its commit tag.
+docker tag "$previous_image" "$rollback_image"
 mkdir "$work/source"
 # Keep Git file modes so the non-root Docker user can read sources even with umask 077.
 git -C "$repo" archive "$revision" | tar -xp -C "$work/source"
@@ -106,7 +108,6 @@ timeout 180 "${compose[@]}" exec -T postgres sh -ec 'pg_dump -U "$POSTGRES_USER"
 "${compose[@]}" exec -T postgres pg_restore --list < "$work/predeploy.dump" >/dev/null
 mv -- "$work/predeploy.dump" "$backup"
 echo "PostgreSQL backup: $backup"
-docker tag "$previous_image" "$rollback_image"
 
 if start_backend "$image" && wait_healthy "$new_image" && docker tag "$image" ottugi-backend:latest; then
   echo "Backend deployed and healthy at $revision."
