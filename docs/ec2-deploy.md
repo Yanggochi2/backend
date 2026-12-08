@@ -28,6 +28,7 @@ AWS IAM에서 OIDC 공급자를 등록한다. 공급자 URL은 `https://token.ac
 
 **GitHub Actions가 맡는 역할**은 EC2 인스턴스 역할과 별도로 만든다. 신뢰 정책의 `<ACCOUNT_ID>`는 AWS 계정 번호로 바꾼다.
 아래 정책은 `Yanggochi2/backend` 저장소의 `main`에서 실행되는 Actions에만 역할 인수를 허용한다.
+이 저장소의 OIDC 주체는 조직 ID와 저장소 ID가 포함된 형식을 사용한다.
 
 ```json
 {
@@ -42,7 +43,7 @@ AWS IAM에서 OIDC 공급자를 등록한다. 공급자 URL은 `https://token.ac
       "Condition": {
         "StringEquals": {
           "token.actions.githubusercontent.com:aud": "sts.amazonaws.com",
-          "token.actions.githubusercontent.com:sub": "repo:Yanggochi2/backend:ref:refs/heads/main"
+          "token.actions.githubusercontent.com:sub": "repo:Yanggochi2@335314819/backend@1394407086:ref:refs/heads/main"
         }
       }
     }
