@@ -34,7 +34,7 @@ def test_export_then_import_with_mapping():
     purl = f"{url}/import-previews/{p['id']}"
     err(h("POST", purl + "/apply", {"baseVersion": s["version"]}), 422, "UNRESOLVED_MAPPING")
     err(h("PATCH", purl, {"dutyMappings": [{"raw": "???", "dutyCode": "AL"}]}), 422, "INVALID_MAPPING")
-    p = h.data("PATCH", purl, {"dutyMappings": [{"raw": "???", "dutyCode": "O"}],
+    p = h.data("PATCH", purl, {"dutyMappings": [{"raw": "???", "dutyCode": "D"}],
                                "nurseMappings": [{"rowNumber": 5, "nurseId": None}]})
     assert p["unresolved"] == {"rows": [], "codes": []}
     err(h("POST", purl + "/apply", {"baseVersion": s["version"] - 1}), 409, "VERSION_CONFLICT")

@@ -3,7 +3,7 @@ from collections import Counter
 from dataclasses import replace
 from datetime import date, timedelta
 
-from app.domain.model import (NIGHT_ONLY_MAX_NIGHTS, SENIOR_ROLES, Duty, DutyRole, Gender, NurseStatus, Roster, Severity,
+from app.domain.model import (SENIOR_ROLES, Duty, DutyRole, Gender, NurseStatus, Roster, Severity,
                               StaffType, Violation)
 from app.domain.rule_engine import assignment_violations
 
@@ -12,11 +12,10 @@ HARD, SOFT = Severity.HARD, Severity.SOFT
 
 def validate(r: Roster) -> list[Violation]:
     out: list[Violation] = []
-    off_notes: list[Violation] = []  # 이월되는 OFF 부족 또는 정원을 지키며 발생한 추가 OFF
+    off_notes: list[Violation] = []
     days = r.days()
     rules = r.rules
     counts = {d: coverage(r, d) for d in days}
-    exact = coverage_matches(r, counts)
 
     for n in r.nurses:
         offs = 0
@@ -40,13 +39,12 @@ def validate(r: Roster) -> list[Violation]:
 
         tolerance = rules.parameter("OFF_TARGET", "maxDeviation")
         target = off_target(r, n)
-        if n.status != NurseStatus.ON_LEAVE and abs(offs - target) > tolerance:
+        if n.status != NurseStatus.ON_LEAVE and (offs > target or offs < target - tolerance):
             v = Violation(SOFT, "OFF_TARGET", n.id, None, None,
-                          f"OFF {'과다' if offs > target else '부족'}: {offs}일 / 목표 {target}일 (허용 편차 ±{tolerance}일)")
-            # 정원이 모두 맞는 근무표의 추가 O는 정원에 맞춰 생긴 휴무로 안내한다.
-            (out if offs > target and not exact else off_notes).append(v)
+                          f"OFF {'과다' if offs > target else '부족'}: {offs}일 / 목표 {target}일")
+            (out if offs > target else off_notes).append(v)
         nights = sum(1 for d in days if r.cell(n.id, d) == Duty.N)
-        limit = NIGHT_ONLY_MAX_NIGHTS if n.duty_role == DutyRole.NIGHT_ONLY else rules.parameter("MAX_MONTHLY_NIGHTS", "max")
+        limit = rules.parameter("MAX_MONTHLY_NIGHTS", "max")
         if nights > limit:
             out.append(Violation(SOFT, "MAX_MONTHLY_NIGHTS", n.id, None, None, f"월 야간 {nights}회 (최대 {limit})"))
         out.extend(_weekly_rest(r, n, days))
@@ -94,15 +92,12 @@ def off_target(r: Roster, n) -> int:
     target = (base * len(days) + len(r.days()) // 2) // len(r.days())
     # 확정된 지난달에 다 못 쓴 O는 이번 달 목표에 더한다 (소속 일수를 넘지 않게)
     target = min(len(days), target + r.off_carry.get(n.id, 0))
-    if n.duty_role == DutyRole.NIGHT_ONLY and r.off_target > 0:
-        target = max(target, len(days) - NIGHT_ONLY_MAX_NIGHTS)
     return target
 
 
 def excess_off_groups(r: Roster) -> list[dict]:
     """OFF를 목표보다 많이 사용한 간호사와 연차로 확인할 수 있는 OFF 날짜."""
     groups = []
-    tolerance = r.rules.parameter("OFF_TARGET", "maxDeviation")
     for nurse in r.nurses:
         if nurse.staff_type != StaffType.NURSE or nurse.status == NurseStatus.ON_LEAVE:
             continue
@@ -110,7 +105,7 @@ def excess_off_groups(r: Roster) -> list[dict]:
                        if duty == Duty.O and nurse.affiliated(day) and day.replace(day=1) == r.month),
                       key=lambda day: (nurse.weekday_only and day.weekday() < 5 and day not in r.holidays, day))
         excess = len(offs) - off_target(r, nurse)
-        if excess > tolerance:
+        if excess > 0:
             groups.append({"nurseId": nurse.id, "name": nurse.name, "excessCount": excess,
                            "dates": [day.isoformat() for day in offs]})
     return groups
@@ -192,11 +187,6 @@ def coverage(r: Roster, d: date) -> dict[Duty, int]:
         if n.staff_type == StaffType.NURSE and x is not None and n.affiliated(d):
             c[x] += 1
     return dict(c)
-
-
-def coverage_matches(r: Roster, counts: dict[date, dict[Duty, int]]) -> bool:
-    return all(by_shift.get(duty, 0) == r.required(duty, day)
-               for day, by_shift in counts.items() for duty in (Duty.D, Duty.E, Duty.N))
 
 
 def has_hard(vs: list[Violation]) -> bool:

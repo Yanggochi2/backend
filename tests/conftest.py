@@ -105,8 +105,6 @@ def fill_rotation(h: Api, s: dict) -> dict:
     """
     pattern = ["D", "D", "E", "E", "O", "O", "N", "N", "O", "O"]
     days = sorted({c["date"] for c in s["cells"]})
-    off = next(r for r in h.data("GET", "/wards/me/rules") if r["code"] == "OFF_TARGET")
-    h.data("PATCH", f"/wards/me/rules/{off['id']}", {"enabled": False})
     holidays = set(s["holidays"])
     from datetime import date
     weekdays = {d for d in days if date.fromisoformat(d).weekday() < 5 and d not in holidays}
@@ -117,6 +115,14 @@ def fill_rotation(h: Api, s: dict) -> dict:
                 ("D" if d in weekdays else "O")
                 if n["role"] == "HEAD_NURSE" else pattern[(2 * (i - 1) + j) % 10]}
                for i, n in enumerate(s["nurses"]) for j, d in enumerate(days)]
+    off_budget = {row["nurseId"]: row["offTarget"] for row in s["statistics"]}
+    for cell in changes:
+        nurse_id = cell["nurseId"]
+        if cell["dutyCode"] == "O":
+            if off_budget[nurse_id] == 0:
+                cell["dutyCode"] = "AL"
+            else:
+                off_budget[nurse_id] -= 1
     h.data("PATCH", f"/wards/me/schedules/{s['id']}/cells", {"baseVersion": s["version"], "changes": changes})
     return h.data("GET", f"/wards/me/schedules/{s['id']}")
 

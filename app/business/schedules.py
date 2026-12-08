@@ -127,6 +127,7 @@ def apply_changes(db: Session, s: Schedule, changes: list[tuple[uuid.UUID, date,
     if len({(nurse_id, d) for nurse_id, d, _ in changes}) != len(changes):
         raise bad_request("VALIDATION_ERROR", "같은 셀이 여러 번 포함되어 있습니다", "changes")
     changed = 0
+    added_off = set()
     for nurse_id, d, duty in changes:
         n = by_id.get(nurse_id)
         if n is None:
@@ -140,6 +141,8 @@ def apply_changes(db: Session, s: Schedule, changes: list[tuple[uuid.UUID, date,
         if (a.duty if a else None) == duty:
             continue
         changed += 1
+        if duty == Duty.O:
+            added_off.add(nurse_id)
         if duty is None:
             db.delete(a)
             existing.pop((nurse_id, d))
@@ -148,6 +151,15 @@ def apply_changes(db: Session, s: Schedule, changes: list[tuple[uuid.UUID, date,
         else:
             existing[(nurse_id, d)] = a = Assignment(schedule_id=s.id, nurse_id=nurse_id, date=d, duty=duty)
             db.add(a)
+    if added_off:
+        proposed: Cells = {n: {} for n in added_off}
+        for (n, d), assignment in existing.items():
+            if n in proposed:
+                proposed[n][d] = assignment.duty
+        excess = validator.excess_off_groups(r.with_cells(proposed))
+        if excess:
+            raise unprocessable("EXCESS_OFF_CONFIRMATION", "월 OFF 한도를 넘습니다. 실제 연차 날짜를 확인해 주세요.",
+                                {"excessOffGroups": excess})
     touch(db, s)
     return changed
 
@@ -174,15 +186,13 @@ def violations(db: Session, user_id: uuid.UUID, schedule_id: uuid.UUID, severity
     return page(vs[page_no * size:(page_no + 1) * size], page_no, size, len(vs))
 
 
-# 확정 창에서 수간호사가 확인하면 넘어갈 수 있는 하드 위반.
-# COVERAGE: 인원 미달 (#120). OFF_TARGET: OFF 과다 — OFF 부족은 다음 달로 이월돼 늘 SOFT라, HARD로 남는 건 과다뿐이다.
-# 한 사람이 보름씩 오프를 몰아 신청하면 연속 근무 상한 때문에 목표를 정확히 맞추는 해가 없다 (12/7 시연 준비)
-ACKNOWLEDGEABLE = ("COVERAGE", "OFF_TARGET")
+# 인원 미달 경고는 현재 버전을 확인한 수간호사가 승인할 수 있다.
+ACKNOWLEDGEABLE = ("COVERAGE",)
 
 
 def confirm(db: Session, user_id: uuid.UUID, schedule_id: uuid.UUID, acknowledged: set[uuid.UUID],
             base_version: int | None = None, staffing_ack: set[uuid.UUID] | None = None) -> dict:
-    """현재 버전의 인원 미달·OFF 과다 경고는 수간호사 확인을 받아 확정할 수 있다 (ACKNOWLEDGEABLE)."""
+    """현재 버전의 인원 미달 경고는 수간호사 확인을 받아 확정할 수 있다."""
     m = members.require_head(db, user_id)
     s = find(db, m, schedule_id)
     lock_row(db, s)
@@ -197,10 +207,13 @@ def confirm(db: Session, user_id: uuid.UUID, schedule_id: uuid.UUID, acknowledge
     if pending:
         raise conflict("PENDING_REQUESTS_EXIST", f"처리하지 않은 신청 {len(pending)}건이 있습니다", pending)
     r = roster(db, s, lock_previous=True)
+    if excess := validator.excess_off_groups(r):
+        raise unprocessable("EXCESS_OFF_CONFIRMATION", "월 OFF 한도를 넘습니다. 실제 연차 날짜를 확인해 주세요.",
+                            {"excessOffGroups": excess})
     vs = check(db, s, r)
     ack_ids = {v["id"] for v in vs if v["severity"] == Severity.HARD and v["ruleCode"] in ACKNOWLEDGEABLE}
     if staffing_ack and (base_version is None or staffing_ack != ack_ids):
-        raise conflict("WARNINGS_CHANGED", "인원 부족·OFF 과다 경고가 바뀌었습니다. 확정 창을 다시 열어 주세요")
+        raise conflict("WARNINGS_CHANGED", "인원 부족 경고가 바뀌었습니다. 확정 창을 다시 열어 주세요")
     hard = [v for v in vs if v["severity"] == Severity.HARD and v["id"] not in (staffing_ack or ())]
     if hard:
         raise conflict("HARD_VIOLATIONS_EXIST", f"하드 위반 {len(hard)}건이 있어 확정할 수 없습니다", hard)
@@ -217,9 +230,8 @@ def confirm(db: Session, user_id: uuid.UUID, schedule_id: uuid.UUID, acknowledge
         o.status = ScheduleStatus.ARCHIVED
     db.flush()
     if staffing_ack:
-        off_over = sum(1 for v in vs if v["id"] in staffing_ack and v["ruleCode"] == "OFF_TARGET")
         audit.log(db, m.ward_id, user_id, "STAFFING_SHORTAGE_ACKNOWLEDGED", "SCHEDULE", s.id, None,
-                  {"version": base_version, "warnings": len(staffing_ack), "offOver": off_over})
+                  {"version": base_version, "warnings": len(staffing_ack)})
     audit.log(db, m.ward_id, user_id, "SCHEDULE_CONFIRMED", "SCHEDULE", s.id, "DRAFT", f"CONFIRMED soft={len(vs)}")
     again = s.confirm_count > 1
     notifications.notify_ward(db, m.ward_id, NotificationType.SCHEDULE_CONFIRMED, f"{s.year_month} 근무표 확정",
@@ -617,18 +629,19 @@ def _coverage(r: Roster) -> list[dict]:
 
 
 def _stat(r: Roster, nurse_id, holidays: set[date]) -> dict:
+    nurse = next(n for n in r.nurses if n.id == nurse_id)
     c: dict[Duty, int] = {}
     weekend = holiday = 0
     for d in r.days():
         x = r.cell(nurse_id, d)
-        if x is None:
+        if x is None or not nurse.affiliated(d):
             continue
         c[x] = c.get(x, 0) + 1
         if x.is_work and d.weekday() >= 5:
             weekend += 1
         if x.is_work and d in holidays:
             holiday += 1
-    off_target = validator.off_target(r, next(n for n in r.nurses if n.id == nurse_id))
+    off_target = validator.off_target(r, nurse)
     return {"nurseId": nurse_id, **{str(k): c.get(k, 0) for k in Duty}, "offTarget": off_target,
             "remainingOff": max(off_target - c.get(Duty.O, 0), 0),
             "excessOff": max(c.get(Duty.O, 0) - off_target, 0),

@@ -43,7 +43,11 @@ class DutyRole(StrEnum):
     PRECEPTOR = "PRECEPTOR"
     NEW = "NEW"
     GENERAL = "GENERAL"
-    NIGHT_ONLY = "NIGHT_ONLY"  # 나이트 전담: N과 OFF만, 월 나이트 15일 이내 (복지부 야간근무 가이드라인)
+    NIGHT_ONLY = "NIGHT_ONLY"  # 기존 저장 데이터용. 배정과 표시에서는 GENERAL로 처리한다.
+
+    @property
+    def rotation_role(self) -> "DutyRole":
+        return DutyRole.GENERAL if self in (DutyRole.PRECEPTOR, DutyRole.NIGHT_ONLY) else self
 
 
 class NurseStatus(StrEnum):
@@ -122,7 +126,6 @@ class RuleSetting:
     parameters: dict = field(default_factory=dict)
 
 
-NIGHT_ONLY_MAX_NIGHTS = 15  # 나이트 전담 월 나이트 상한
 SENIOR_ROLES = frozenset({DutyRole.CHARGE})  # 프리셉터는 직급이 아니다. 기존 선택 규칙 호환용
 
 
@@ -196,6 +199,10 @@ class NurseInfo:
     skill_level: int = 3  # 숙련도 1~5 (SKILL_MIX)
     staff_type: StaffType = StaffType.NURSE
     gender: Gender = Gender.FEMALE
+
+    def __post_init__(self):
+        if self.duty_role == DutyRole.NIGHT_ONLY:
+            object.__setattr__(self, "duty_role", DutyRole.GENERAL)
 
     @property
     def weekday_only(self) -> bool:

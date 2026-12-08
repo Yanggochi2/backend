@@ -8,7 +8,7 @@
 from datetime import date
 from math import ceil
 
-from app.domain.model import NIGHT_ONLY_MAX_NIGHTS, Duty, DutyRole, NurseInfo, NurseStatus, Roster, StaffType
+from app.domain.model import Duty, NurseInfo, NurseStatus, Roster, StaffType
 from app.domain.validator import coverage, off_target
 
 
@@ -22,9 +22,7 @@ def recommend(r: Roster, *, keep_fixed_offs: bool = False) -> dict:
         fixed = sum(r.cell(n.id, d) in (Duty.AL, Duty.ED) for d in mine)
         work = max(0, len(mine) - off_target(r, n) - fixed)
         supply += work
-        if n.duty_role == DutyRole.NIGHT_ONLY:
-            night_cap += min(work, NIGHT_ONLY_MAX_NIGHTS)
-        elif n.status != NurseStatus.PREGNANT:
+        if n.status != NurseStatus.PREGNANT:
             night_cap += min(work, r.rules.parameter("MAX_MONTHLY_NIGHTS", "max"))
     total = supply // len(days)
     night = min(total // 3, night_cap // len(days))
@@ -86,8 +84,7 @@ def _day_headroom(r: Roster, keep_fixed_offs: bool) -> dict[date, int]:
                    and n.status != NurseStatus.ON_LEAVE and r.cell(n.id, d) not in blocked
                    and (not n.weekday_only or (d.weekday() < 5 and d not in r.holidays))]
         day_evening = r.required(Duty.D, d) + r.required(Duty.E, d)
-        result[d] = min(len(present) - day_evening - r.required(Duty.N, d),
-                        sum(n.duty_role != DutyRole.NIGHT_ONLY for n in present) - day_evening)
+        result[d] = len(present) - day_evening - r.required(Duty.N, d)
     return result
 
 
@@ -121,6 +118,20 @@ def shortage(r: Roster) -> dict | None:
     return {**rec, "shortDays": short, "nursesNeeded": ceil(short / max(1, len(r.days()) - r.off_target))}
 
 
+def unavoidable_excess_offs(r: Roster) -> int:
+    """정원을 다 채워도 월 O 한도를 지킬 수 없는 근무 슬롯 수의 하한."""
+    days = r.days()
+    minimum_work = 0
+    for nurse in r.nurses:
+        if nurse.staff_type != StaffType.NURSE or nurse.status == NurseStatus.ON_LEAVE:
+            continue
+        affiliated = [day for day in days if nurse.affiliated(day)]
+        other_leave = sum(r.cell(nurse.id, day) in (Duty.AL, Duty.ED) for day in affiliated)
+        minimum_work += max(0, len(affiliated) - off_target(r, nurse) - other_leave)
+    shifts = sum(r.required(duty, day) for day in days for duty in (Duty.D, Duty.E, Duty.N))
+    return max(0, minimum_work - shifts)
+
+
 def night_opportunities(r: Roster, nurse: NurseInfo, days: list[date]) -> int:
     """소속 기간 안에서 고정 근무와 충돌하지 않는 야간 후보 일수."""
     if (nurse.staff_type != StaffType.NURSE or nurse.weekday_only
@@ -144,11 +155,9 @@ def night_shortage(r: Roster) -> dict | None:
         possible = night_opportunities(r, nurse, days)
         if not possible:
             continue
-        dedicated = nurse.duty_role == DutyRole.NIGHT_ONLY
-        limit = NIGHT_ONLY_MAX_NIGHTS if dedicated else ordinary_limit
         # 이미 고정된 N은 상한을 넘었어도 지킬 수밖에 있으므로 그 배정만큼은 포함한다.
         fixed = sum(nurse.affiliated(day) and r.cell(nurse.id, day) == Duty.N for day in days)
-        capacity += min(possible, max(limit, fixed)) if dedicated or capped else possible
+        capacity += min(possible, max(ordinary_limit, fixed)) if capped else possible
     if capacity < required:
         return {"requiredNights": required, "availableNights": capacity, "missingNights": required - capacity}
     return None

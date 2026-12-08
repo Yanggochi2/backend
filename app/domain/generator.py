@@ -13,9 +13,9 @@ from datetime import date, timedelta
 from ortools.sat.python import cp_model
 
 from app.domain import greedy, staffing
-from app.domain.model import (NIGHT_ONLY_MAX_NIGHTS, SENIOR_ROLES, Cells, Duty, DutyRole, NurseStatus, Roster,
+from app.domain.model import (SENIOR_ROLES, Cells, Duty, DutyRole, NurseStatus, Roster,
                               Severity, StaffType)
-from app.domain.rule_engine import REVERSE
+from app.domain.rule_engine import REVERSE, SHIFT_STREAK_LIMITS
 from app.domain.validator import SKILL_TOLERANCE, has_role, off_target
 
 SHIFTS = (Duty.D, Duty.E, Duty.N, Duty.O)
@@ -32,10 +32,9 @@ FAIRNESS_WEIGHT = 10
 NIGHT_FAIRNESS_WEIGHT = 200
 SHIFT_SHARE_WEIGHT = {Duty.E: 600, Duty.N: 800}
 OFF_EXACT_WEIGHT = 30  # 허용 편차 안에서도 목표에 가깝게
-OFF_BALANCE_WEIGHT = 1_200  # 한 사람에게 추가 OFF가 몰리는 정도
 # "되도록 그대로 둘" 칸(prefer)을 바꿀 때 칸당 감점. 소프트 규칙보다 크고 인원 부족(COVERAGE_WEIGHT)보다 작다
 KEEP_WEIGHT = 2_000
-COMFORT_WEIGHT = 8  # 연속 근무 권장 상한(MAX_CONSECUTIVE_WORK - 1)을 넘을 때 감점 (2단계 소프트)
+COMFORT_WEIGHT = 125  # 연속 근무 권장 상한(MAX_CONSECUTIVE_WORK - 1)을 넘을 때 감점
 # 하드 규칙끼리(또는 고정 칸과) 부딪쳐 해가 없을 때, 하드 규칙을 이 감점으로 바꿔 다시 푼다.
 # 인원 부족(최대 COVERAGE_WEIGHT×3)·신입 단독 야간(NEW_ALONE_WEIGHT)보다 커서 여전히 하드 규칙을 먼저 지킨다
 HARD_PENALTY = 100_000
@@ -97,7 +96,7 @@ def _solve(model: "_Model", start: Cells, deadline: float, total: float) -> Cell
     best = None
     # 고정 휴무 또는 여유 인력이 있으면 정원과 신입 지원을 먼저 맞춘 해를 확보한다.
     # 이때 OFF·교대별 편중을 같이 최적화하면 정원이 모자란 해에서 탐색 시간이 끝날 수 있다.
-    staffing_first = model.has_fixed_absence or model.off_excess_peak is not None
+    staffing_first = model.has_fixed_absence or model.staffing_balance > 0
     first_minimum = COVERAGE_WEIGHT if staffing_first else SOFTENED_WEIGHT
     first_share = 0.45 if staffing_first else 0.3
     for minimum, limit in ((first_minimum, total * first_share), (0, None)):
@@ -167,15 +166,11 @@ class _Model:
         )
         lookback = max(LOOKBACK_DAYS, *(r.rules.parameter(code, key) for code, key in (
             ("MAX_CONSECUTIVE_WORK", "max"), ("MAX_CONSECUTIVE_NIGHTS", "max"),
-            ("MAX_CONSECUTIVE_EVENINGS", "max"), ("NIGHT_REST", "nights"))))
+            ("MAX_CONSECUTIVE_EVENINGS", "max"), ("MAX_CONSECUTIVE_DAYS", "max"), ("NIGHT_REST", "nights"))))
         self.timeline = [self.days[0] - timedelta(days=k) for k in range(lookback, 0, -1)] + self.days
         self.cost: list = []  # (가중치, 선형식)
         self.skill_outliers: list = []
         self.coverage_shortfalls: list = []
-        self.off_excess_peak = (self.m.NewIntVar(0, len(self.days), "off_excess_peak")
-                                if self.staffing_balance > 0 and self.rules.enabled("OFF_TARGET") else None)
-        if self.off_excess_peak is not None:
-            self.cost.append((OFF_BALANCE_WEIGHT, self.off_excess_peak))
         self.free: dict = {}  # (간호사 id, 날짜) -> {Duty: BoolVar}
         for n in r.nurses:
             for d in self.days:
@@ -277,14 +272,13 @@ class _Model:
             if self.r.cell(n.id, d) == Duty.ED:
                 for x in (Duty.E, Duty.N):
                     self.forbid([self.lit(n, d - timedelta(days=1), x)], self.weight("NIGHT_TO_DAY"))
-        w = self.weight("MAX_CONSECUTIVE_NIGHTS")
-        k = rules.parameter("MAX_CONSECUTIVE_NIGHTS", "max")
-        for i in range(len(t) - k):
-            self.forbid([self.lit(n, d, Duty.N) for d in t[i:i + k + 1]], w)
-        if rules.enabled("MAX_CONSECUTIVE_EVENINGS"):
-            k = rules.parameter("MAX_CONSECUTIVE_EVENINGS", "max")
+        for code, duty in SHIFT_STREAK_LIMITS.items():
+            if not rules.enabled(code) or (duty == Duty.D and n.weekday_only):
+                continue
+            k = rules.parameter(code, "max")
+            w = self.weight(code) if duty == Duty.N else None
             for i in range(len(t) - k):
-                self.forbid([self.lit(n, d, Duty.E) for d in t[i:i + k + 1]], None)
+                self.forbid([self.lit(n, d, duty) for d in t[i:i + k + 1]], w)
         w = self.weight("MAX_CONSECUTIVE_WORK")
         k = rules.parameter("MAX_CONSECUTIVE_WORK", "max")
         for i in range(len(t) - k):
@@ -305,9 +299,11 @@ class _Model:
                         self.forbid(nights + [self.lit(n, c, REST), next_work], None)
         # 나이트 사이 휴무가 하루뿐인 N·휴무·N (12/1 시연: N N N O N N N). 검증기는 SOFT 경고지만
         # 자동 생성은 1단계에서 하드 규칙과 함께 맞춘다 (WEIGHTS: SOFTENED_WEIGHT). 병동이 HARD로 바꾸면 제약이 된다
-        w = self.weight("NIGHT_GAP")
-        for a, b, c in zip(t, t[1:], t[2:]):
-            self.forbid([self.lit(n, a, Duty.N), self.lit(n, b, REST), self.lit(n, c, Duty.N)], w)
+        if rules.enabled("NIGHT_GAP"):
+            for a, b, c in zip(t, t[1:], t[2:]):
+                first, last = self.lit(n, a, Duty.N), self.lit(n, c, Duty.N)
+                if not (first is True and last is True):
+                    self.forbid([first, self.lit(n, b, REST), last], None)
         w = self.weight("PING_PONG")
         if w is not SKIP:
             # 한 번의 연속 근무 안에 D와 N이 함께 있으면 안 된다 (DDEEN, DDNN 등). 휴무 없이 D 다음 N까지의 구간을 막는다
@@ -344,9 +340,6 @@ class _Model:
                 for x in (Duty.D, Duty.E, Duty.N):
                     if x not in allowed:
                         self.forbid([self.lit(n, d, x)], self.weight("CHARGE_DAY_ONLY"))
-            if n.duty_role == DutyRole.NIGHT_ONLY:
-                for x in (Duty.D, Duty.E):
-                    self.forbid([self.lit(n, d, x)], self.weight("NIGHT_ONLY_SHIFT"))
 
     def _nurse_soft(self, n):
         r, days = self.r, self.days
@@ -359,10 +352,7 @@ class _Model:
         for d, x in r.wish_duties.get(n.id, {}).items():
             if (n.id, d) in self.free:
                 self.forbid([_neg(self.lit(n, d, x))], w)
-        if n.duty_role == DutyRole.NIGHT_ONLY:
-            fixed_nights = sum(r.cell(n.id, d) == Duty.N for d in days)
-            self.at_most(self.count(n, days, Duty.N), max(NIGHT_ONLY_MAX_NIGHTS, fixed_nights), None, len(days))
-        elif (w := self.weight("MAX_MONTHLY_NIGHTS")) is not SKIP:
+        if (w := self.weight("MAX_MONTHLY_NIGHTS")) is not SKIP:
             self.at_most(self.count(n, days, Duty.N), self.rules.parameter("MAX_MONTHLY_NIGHTS", "max"), w, len(days))
         if n.weekday_only and n.status != NurseStatus.ON_LEAVE:
             # 수간호사·차지: 평일 D를 우선하되 D 정원을 넘는 인원은 OFF가 된다.
@@ -373,30 +363,15 @@ class _Model:
             if (w := self.weight("OFF_TARGET")) is not SKIP:
                 self.at_least(rest, target, w)
         elif n.status != NurseStatus.ON_LEAVE:
-            # O는 기본 HARD·편차 0. 명시적으로 SOFT로 낮춘 경우에만 감점한다.
             affiliated = [d for d in days if n.affiliated(d)]
             rest = self.count(n, affiliated, Duty.O)
-            w = self.weight("OFF_TARGET")
-            if w is not SKIP:
+            if self.rules.enabled("OFF_TARGET"):
                 target, dev = off_target(r, n), self.rules.parameter("OFF_TARGET", "maxDeviation")
-                # 목표만큼 O를 모두 쓰면 정원을 채울 수 없는 달은 미사용분을 이월한다.
-                # 연속 근무·야간 회복 제약은 그대로 두고 월 O 목표의 하한만 감점으로 둔다.
-                can_carry_off = self.has_fixed_absence and self.staffing_balance < 0
-                lower_weight = SOFTENED_WEIGHT if w is None and can_carry_off else w
-                self.at_least(rest, target - dev, lower_weight)
-                # 고정 OFF가 상한을 이미 넘으면 이 사람의 상한만 감점으로 바꿔 휴식 규칙과 다른 사람의 상한을 지킨다.
+                # 부족한 OFF는 이월할 수 있다. 고정 입력에서 이미 넘긴 O만 보존하고 새 초과는 만들지 않는다.
+                self.at_least(rest, target - dev, SOFTENED_WEIGHT)
                 fixed_off = sum(r.cell(n.id, d) == Duty.O for d in affiliated)
-                limit = target + dev
-                off_weight = w
-                if w is None and self.staffing_balance > 0:
-                    off_weight = SOFTENED_WEIGHT
-                elif w is None and fixed_off > limit:
-                    off_weight = HARD_PENALTY
-                self.at_most(rest, limit, off_weight, len(days))
-                if self.off_excess_peak is not None:
-                    self.m.Add(rest - max(limit, fixed_off) <= self.off_excess_peak)
+                self.at_most(rest, max(target, fixed_off), None, len(days))
                 self.at_least(rest, target, OFF_EXACT_WEIGHT)
-                self.at_most(rest, target, OFF_EXACT_WEIGHT, len(days))
         w_nod, w_iso, w_blk = self.weight("NIGHT_OFF_DAY"), self.weight("ISOLATED_SHIFT"), self.weight("SHIFT_BLOCK")
         for d in days:
             if self.known(n, d - one) and self.known(n, d - 2 * one):
@@ -431,6 +406,11 @@ class _Model:
         w = self.weight("WEEKLY_REST")
         if w is SKIP:
             return
+        if not n.weekday_only:
+            for start in range(len(self.timeline) - 6):
+                window = self.timeline[start:start + 7]
+                if window[-1] >= self.days[0] and all(self.known(n, d) for d in window):
+                    self.at_most(self.count(n, window, WORK), 5, COMFORT_WEIGHT, 7)
         for monday in (d for d in self.days if d.weekday() == 0 and d + timedelta(days=6) <= self.days[-1]):
             week = [monday + timedelta(days=i) for i in range(7)]
             if not all(n.affiliated(d) and self.known(n, d) for d in week):
@@ -504,7 +484,7 @@ class _Model:
         days = self.days
         full = [n for n in self.r.nurses if n.affiliated(days[0]) and n.affiliated(days[-1])
                 and n.status != NurseStatus.ON_LEAVE and not n.weekday_only]
-        shift = [n for n in full if n.duty_role != DutyRole.NIGHT_ONLY]
+        shift = full
         weekend = [d for d in days if d.weekday() >= 5]
         night_ok = [n for n in shift if n.status != NurseStatus.PREGNANT and n.duty_role != DutyRole.CHARGE]
         # 나이트 전담·차지는 일반 교대 간호사의 횟수 비교에서 제외한다.
@@ -525,12 +505,8 @@ class _Model:
         self._add_shift_share(Duty.E, sum(self.r.required(Duty.E, d) for d in days))
 
     def _night_share(self):
-        """야간 전담이 맡을 수 있는 몫을 먼저 빼고 교대 인력의 목표를 구한다."""
         r, days = self.r, self.days
-        reserved = sum(min(staffing.night_opportunities(r, n, days), NIGHT_ONLY_MAX_NIGHTS,
-                           max(0, sum(n.affiliated(d) for d in days) - off_target(r, n)))
-                       for n in r.nurses if n.duty_role == DutyRole.NIGHT_ONLY)
-        self._add_shift_share(Duty.N, max(0, sum(r.required(Duty.N, d) for d in days) - reserved))
+        self._add_shift_share(Duty.N, sum(r.required(Duty.N, d) for d in days))
 
     def _add_shift_share(self, duty: Duty, total: int):
         """필요 근무 수를 소속 기간과 고정 근무를 고려한 배정 가능 일수에 비례해 나눈다."""
@@ -538,7 +514,7 @@ class _Model:
         if not total:
             return
         able = [n for n in r.nurses if n.staff_type == StaffType.NURSE and not n.weekday_only
-                and n.status != NurseStatus.ON_LEAVE and n.duty_role not in (DutyRole.NIGHT_ONLY, DutyRole.CHARGE)]
+                and n.status != NurseStatus.ON_LEAVE and n.duty_role != DutyRole.CHARGE]
         room = {n.id: staffing.night_opportunities(r, n, days) if duty == Duty.N else
                 sum(n.affiliated(d) and r.cell(n.id, d) in (None, duty) for d in days) for n in able}
         whole = sum(room.values())

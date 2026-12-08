@@ -142,9 +142,7 @@ def test_night_gap_warns_but_does_not_block_confirm():
     ns = add_nurses(h, 1)
     s = h.data("POST", "/wards/me/schedules", {"yearMonth": YM})
     days = sorted({c["date"] for c in s["cells"]})
-    pattern = ["N", "N", "O", "N", "N"] + ["O"] * (len(days) - 5)  # N N · 휴무 하루 · N N
-    off = next(r for r in h.data("GET", "/wards/me/rules") if r["code"] == "OFF_TARGET")
-    h.data("PATCH", f"/wards/me/rules/{off['id']}", {"enabled": False})
+    pattern = ["N", "N", "O", "N", "N"] + ["AL"] * (len(days) - 5)  # N N · 휴무 하루 · N N
     cov = next(r for r in h.data("GET", "/wards/me/rules") if r["code"] == "COVERAGE")
     h.data("PATCH", f"/wards/me/rules/{cov['id']}", {"enabled": False})
     h.data("PATCH", f"/wards/me/schedules/{s['id']}/cells",

@@ -9,7 +9,7 @@ from app.business import audit, members, nurses, schedules
 from datetime import timedelta
 
 from app.business.common import ApiException, RateLimiter, bad_request, conflict, not_found, sha256
-from app.domain.model import Duty, DutyRole
+from app.domain.model import Duty
 from app.domain.nurse_sort import sorted_nurses
 from app.persistence.models import Schedule, ScheduleShare, Ward
 
@@ -124,7 +124,7 @@ def get(db: Session, token: str, sort: str | None, q: str | None = None, access:
             "nurseCount": len(roster.nurses),
             "defaultView": "month", "defaultSort": "proficiency", "sort": order, "query": query,
             "nurses": [{"id": n.id, "name": n.name, "role": n.role, "staffType": n.staff_type,
-                        "dutyRole": DutyRole.GENERAL if n.duty_role == DutyRole.PRECEPTOR else n.duty_role} for n in rows],
+                        "dutyRole": n.duty_role.rotation_role} for n in rows],
             "cells": [{"nurseId": n.id, "date": d.isoformat(),
                        "dutyCode": Duty.O if roster.cell(n.id, d) in (Duty.AL, Duty.ED) else roster.cell(n.id, d),
                        "editable": False} for n in rows for d in roster.days()]}
