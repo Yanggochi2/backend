@@ -94,9 +94,9 @@ def _solve(model: "_Model", start: Cells, deadline: float, total: float) -> Cell
     solver.parameters.num_workers = 8
     solver.parameters.random_seed = 0
     best = None
-    # 고정 휴무 또는 여유 인력이 있으면 정원과 신입 지원을 먼저 맞춘 해를 확보한다.
-    # 이때 OFF·교대별 편중을 같이 최적화하면 정원이 모자란 해에서 탐색 시간이 끝날 수 있다.
-    staffing_first = model.has_fixed_absence or model.staffing_balance > 0
+    # 고정 휴무가 있거나 개인별 OFF 한도를 채우면 여유가 없는 달에는 먼저 정원을 맞춘다.
+    # 정원·OFF 한도가 팽팽히 맞닿은 입력에서 편중까지 한꺼번에 풀면 첫 해를 찾기 어렵다.
+    staffing_first = model.has_fixed_absence or model.staffing_balance >= 0
     first_minimum = COVERAGE_WEIGHT if staffing_first else SOFTENED_WEIGHT
     first_share = 0.45 if staffing_first else 0.3
     for minimum, limit in ((first_minimum, total * first_share), (0, None)):
