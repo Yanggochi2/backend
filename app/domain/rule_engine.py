@@ -27,6 +27,7 @@ def assignment_violations(r: Roster, n: NurseInfo, d: date, *, for_generation: b
     if n.status == NurseStatus.PREGNANT and x == Duty.N:
         add("PREGNANT_NIGHT", "임신 상태 N 배정 불가")
     for code, predicate in (("MAX_CONSECUTIVE_NIGHTS", lambda v: v == Duty.N),
+                            ("MAX_CONSECUTIVE_EVENINGS", lambda v: v == Duty.E),
                             ("MAX_CONSECUTIVE_WORK", lambda v: v is not None and v.is_work)):
         if not predicate(x):
             continue
@@ -37,7 +38,8 @@ def assignment_violations(r: Roster, n: NurseInfo, d: date, *, for_generation: b
             previous -= timedelta(days=1)
         limit = rules.parameter(code, "max")
         if count > limit:
-            add(code, f"연속 근무 {count}일 (최대 {limit})")
+            label = "이브닝" if code == "MAX_CONSECUTIVE_EVENINGS" else "근무"
+            add(code, f"연속 {label} {count}일 (최대 {limit})")
     one = timedelta(days=1)
     k = rules.parameter("NIGHT_REST", "nights")
     p = [r.cell(n.id, d - i * one) for i in range(1, max(k, 3) + 2)]  # p[0] = 전날
@@ -90,7 +92,7 @@ def can_assign(r: Roster, n: NurseInfo, duty: Duty, d: date) -> bool:
 
     def protects(code):
         # 기존 수동·고정 배정에는 회복 권고를 보여 주고, 새 자동 배정은 실제로 피한다.
-        return code == "NIGHT_RECOVERY" or r.rules.enforced(code)
+        return code in {"NIGHT_RECOVERY", "MAX_CONSECUTIVE_EVENINGS"} or r.rules.enforced(code)
 
     existing = {(v.rule_id, v.date) for day in days for v in assignment_violations(r, n, day, for_generation=True)
                 if protects(v.rule_id)}

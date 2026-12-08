@@ -102,6 +102,44 @@ def test_locked_leave_can_use_existing_off_carry_to_fill_staffing():
     assert all(result.cell(n, day) == duty for n, row in fixed.items() for day, duty in row.items())
 
 
+def test_evening_run_is_capped_across_the_month_boundary():
+    n = nurse(1)
+    before = {n.id: {NOV - timedelta(days=i): Duty.E for i in range(1, 5)}}
+    r = Roster(NOV, [n], {}, rules(0, 1, 0), 0, before=before)
+    model = _Model(r, soften_hard=True)
+    model._nurse_hard(n)
+    model.m.Add(model.lit(n, NOV, Duty.E) == 1)
+    assert cp_model.CpSolver().Solve(model.m) == cp_model.INFEASIBLE
+    assert greedy.generate(r)[n.id][NOV] == Duty.O
+    fixed = r.with_cells({n.id: {NOV: Duty.E}})
+    assert any(v.rule_id == "MAX_CONSECUTIVE_EVENINGS" and v.severity == Severity.SOFT for v in validate(fixed))
+
+
+def test_recommendation_explains_remainder_without_overwriting_dates():
+    ns = [nurse(i) for i in range(1, 7)]
+    locked = DAYS[8]
+    r = Roster(NOV, ns, {1: {DAYS[5]: Duty.AL}}, rules(2, 1, 0), 9,
+               daily_staffing={locked: {"D": 1, "E": 0}})
+    hint = staffing.recommend(r)
+    quotas = hint["surplusRecommended"]
+    base = replace(r, rules=rules(quotas["D"], quotas["E"], quotas["N"]))
+    assert hint["surplusAfterRecommendation"] == staffing.recommend(base)["surplus"] > 0
+    suggestions = {date.fromisoformat(row["date"]): {"D": row["D"]} for row in hint["dailyStaffingRecommended"]}
+    assert suggestions and locked not in suggestions
+    adjusted = replace(base, daily_staffing={**r.daily_staffing, **suggestions})
+    assert staffing.recommend(adjusted)["surplus"] == max(0, hint["surplusAfterRecommendation"] - len(suggestions))
+
+
+def test_recommendation_accounts_for_fixed_off_before_raising_monthly_quotas():
+    ns = [nurse(i) for i in range(1, 9)]
+    busy_day = DAYS[12]
+    r = Roster(NOV, ns, {i: {busy_day: Duty.O} for i in range(1, 6)}, rules(2, 1, 0), 10)
+    hint = staffing.recommend(r, keep_fixed_offs=True)
+    assert hint["surplus"] > len(DAYS)
+    assert hint["surplusRecommended"] == hint["current"]
+    assert all(row["date"] != busy_day.isoformat() for row in hint["dailyStaffingRecommended"])
+
+
 def test_small_ward_keeps_every_hard_rule():
     ns = [nurse(1, DutyRole.CHARGE), nurse(2, status=NurseStatus.PREGNANT), nurse(3, DutyRole.NEW)]
     ns += [nurse(i) for i in range(4, 16)]

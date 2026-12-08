@@ -16,6 +16,7 @@ CATALOG = {
     "COVERAGE": RuleDef("듀티별 정원 미달", "HARD", params={"D": 0, "E": 0, "N": 0}),
     "COVERAGE_EXCESS": RuleDef("듀티별 정원 초과 금지", "HARD", locked=True),
     "MAX_CONSECUTIVE_NIGHTS": RuleDef("연속 야간 최대 일수", "HARD", params={"max": 3}),
+    "MAX_CONSECUTIVE_EVENINGS": RuleDef("연속 이브닝 최대 일수", "SOFT", params={"max": 4}),
     "MAX_CONSECUTIVE_WORK": RuleDef("연속 근무 최대 일수", "HARD", params={"max": 5}),
     "NIGHT_TO_DAY": RuleDef("역순환 금지 (E→D, N→D, N→E)", "HARD"),
     # 나이트를 이어서 3번 하면 다음 날은 반드시 OFF (11/30: "나이트 3번당 오프 +1" 대신). 끄거나 완화할 수 없다

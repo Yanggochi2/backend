@@ -32,6 +32,7 @@ FAIRNESS_WEIGHT = 10
 NIGHT_FAIRNESS_WEIGHT = 200
 SHIFT_SHARE_WEIGHT = {Duty.E: 600, Duty.N: 800}
 OFF_EXACT_WEIGHT = 30  # 허용 편차 안에서도 목표에 가깝게
+OFF_BALANCE_WEIGHT = 1_200  # 한 사람에게 추가 OFF가 몰리는 정도
 # "되도록 그대로 둘" 칸(prefer)을 바꿀 때 칸당 감점. 소프트 규칙보다 크고 인원 부족(COVERAGE_WEIGHT)보다 작다
 KEEP_WEIGHT = 2_000
 COMFORT_WEIGHT = 8  # 연속 근무 권장 상한(MAX_CONSECUTIVE_WORK - 1)을 넘을 때 감점 (2단계 소프트)
@@ -94,10 +95,11 @@ def _solve(model: "_Model", start: Cells, deadline: float, total: float) -> Cell
     solver.parameters.num_workers = 8
     solver.parameters.random_seed = 0
     best = None
-    # 고정 휴무가 많으면 정원과 신입 지원 인원을 먼저 맞춘 해를 확보한다.
+    # 고정 휴무 또는 여유 인력이 있으면 정원과 신입 지원을 먼저 맞춘 해를 확보한다.
     # 이때 OFF·교대별 편중을 같이 최적화하면 정원이 모자란 해에서 탐색 시간이 끝날 수 있다.
-    first_minimum = COVERAGE_WEIGHT if model.has_fixed_absence else SOFTENED_WEIGHT
-    first_share = 0.45 if model.has_fixed_absence else 0.3
+    staffing_first = model.has_fixed_absence or model.off_excess_peak is not None
+    first_minimum = COVERAGE_WEIGHT if staffing_first else SOFTENED_WEIGHT
+    first_share = 0.45 if staffing_first else 0.3
     for minimum, limit in ((first_minimum, total * first_share), (0, None)):
         priority_cost = sum(w * e for w, e in model.cost if w >= minimum)
         # 교대에 한 숙련도만 몰린 초기 해는 나중에 바꾸기 어려워, 허용 범위를 벗어나는 팀은 먼저 줄인다.
@@ -118,6 +120,9 @@ def _solve(model: "_Model", start: Cells, deadline: float, total: float) -> Cell
             if minimum:
                 # 2단계가 1단계 결과(하드 규칙과 정원 미달)를 되돌리지 않게 묶는다
                 model.m.Add(priority_cost <= solver.Value(priority_cost))
+                if model.coverage_shortfalls:
+                    shortages = sum(model.coverage_shortfalls)
+                    model.m.Add(shortages <= solver.Value(shortages))
     return best
 
 
@@ -161,10 +166,16 @@ class _Model:
             for d in self.days if d.weekday() < 5 and d not in r.holidays
         )
         lookback = max(LOOKBACK_DAYS, *(r.rules.parameter(code, key) for code, key in (
-            ("MAX_CONSECUTIVE_WORK", "max"), ("MAX_CONSECUTIVE_NIGHTS", "max"), ("NIGHT_REST", "nights"))))
+            ("MAX_CONSECUTIVE_WORK", "max"), ("MAX_CONSECUTIVE_NIGHTS", "max"),
+            ("MAX_CONSECUTIVE_EVENINGS", "max"), ("NIGHT_REST", "nights"))))
         self.timeline = [self.days[0] - timedelta(days=k) for k in range(lookback, 0, -1)] + self.days
         self.cost: list = []  # (가중치, 선형식)
         self.skill_outliers: list = []
+        self.coverage_shortfalls: list = []
+        self.off_excess_peak = (self.m.NewIntVar(0, len(self.days), "off_excess_peak")
+                                if self.staffing_balance > 0 and self.rules.enabled("OFF_TARGET") else None)
+        if self.off_excess_peak is not None:
+            self.cost.append((OFF_BALANCE_WEIGHT, self.off_excess_peak))
         self.free: dict = {}  # (간호사 id, 날짜) -> {Duty: BoolVar}
         for n in r.nurses:
             for d in self.days:
@@ -235,6 +246,7 @@ class _Model:
         short = self.m.NewIntVar(0, need, "")
         self.m.Add(expr + short >= need)
         self.cost.append((weight, short))
+        return short
 
     def at_most(self, expr, limit: int, weight, upper: int):
         if weight is SKIP:
@@ -269,6 +281,10 @@ class _Model:
         k = rules.parameter("MAX_CONSECUTIVE_NIGHTS", "max")
         for i in range(len(t) - k):
             self.forbid([self.lit(n, d, Duty.N) for d in t[i:i + k + 1]], w)
+        if rules.enabled("MAX_CONSECUTIVE_EVENINGS"):
+            k = rules.parameter("MAX_CONSECUTIVE_EVENINGS", "max")
+            for i in range(len(t) - k):
+                self.forbid([self.lit(n, d, Duty.E) for d in t[i:i + k + 1]], None)
         w = self.weight("MAX_CONSECUTIVE_WORK")
         k = rules.parameter("MAX_CONSECUTIVE_WORK", "max")
         for i in range(len(t) - k):
@@ -377,6 +393,8 @@ class _Model:
                 elif w is None and fixed_off > limit:
                     off_weight = HARD_PENALTY
                 self.at_most(rest, limit, off_weight, len(days))
+                if self.off_excess_peak is not None:
+                    self.m.Add(rest - max(limit, fixed_off) <= self.off_excess_peak)
                 self.at_least(rest, target, OFF_EXACT_WEIGHT)
                 self.at_most(rest, target, OFF_EXACT_WEIGHT, len(days))
         w_nod, w_iso, w_blk = self.weight("NIGHT_OFF_DAY"), self.weight("ISOLATED_SHIFT"), self.weight("SHIFT_BLOCK")
@@ -445,7 +463,9 @@ class _Model:
                 assigned = sum(self.lit(n, d, x) * 1 for n in on)
                 need = r.required(x, d)
                 # 인력이 모자라면 D부터 비우고 E, N 순서로 지킨다
-                self.at_least(assigned, need, w if w is SKIP else w * SHORT_PRIORITY[x])
+                short = self.at_least(assigned, need, w if w is SKIP else w * SHORT_PRIORITY[x])
+                if short is not None:
+                    self.coverage_shortfalls.append(short)
                 # API는 정원을 넘는 고정 근무를 미리 거절한다. 직접 입력된 고정 칸도 생성기가 덮어쓰지 않는다.
                 fixed = sum(r.cell(n.id, d) == x for n in on)
                 self.at_most(assigned, max(need, fixed), None, len(on))

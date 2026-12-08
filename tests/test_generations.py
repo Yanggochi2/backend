@@ -195,6 +195,8 @@ def test_staffing_quota_assigns_surplus_to_off_and_can_confirm():
     assert preview["staffingSurplus"] == {
         "estimatedExcessOffs": recommendation["surplus"], "current": recommendation["current"],
         "recommended": recommendation["surplusRecommended"],
+        "surplusAfterRecommendation": recommendation["surplusAfterRecommendation"],
+        "dailyStaffingRecommended": recommendation["dailyStaffingRecommended"],
     }
     assert preview["staffingSurplus"]["estimatedExcessOffs"] > 0
     job = h.generation(path + "/generations", {"maxSeconds": 15})
