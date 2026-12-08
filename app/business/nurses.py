@@ -29,7 +29,7 @@ def list_(db: Session, user_id: uuid.UUID, q: str | None, role: Role | None, dut
             if (include_retired or status == NurseStatus.RETIRED or n.status != NurseStatus.RETIRED)
             and (not q or q.strip() in n.name)
             and (role is None or n.role == role)
-            and (duty_role is None or n.duty_role == duty_role)
+            and (duty_role is None or n.duty_role.rotation_role == duty_role)
             and (staff_type is None or n.staff_type == staff_type)
             and (status is None or n.status == status)]
     rows = sorted_nurses(rows, sort)
@@ -46,6 +46,8 @@ def get(db: Session, user_id: uuid.UUID, nurse_id: uuid.UUID) -> dict:
 def create(db: Session, user_id: uuid.UUID, f: dict) -> dict:
     """계정 없이 간호사를 등록한다. role·병동은 서버에서 정한다."""
     m = members.require_head(db, user_id)
+    if f.get("duty_role") == DutyRole.NIGHT_ONLY:
+        raise unprocessable("INVALID_STAFF_ROLE", "야간전담은 종료된 직무 유형입니다")
     f = dict(f)
     f.setdefault("staff_type", StaffType.NURSE)
     f["skill_level"] = recommended_skill(f["career_months"], f["affiliation_start"])
@@ -67,6 +69,8 @@ def create(db: Session, user_id: uuid.UUID, f: dict) -> dict:
 def patch(db: Session, user_id: uuid.UUID, nurse_id: uuid.UUID, changes: dict, version: int | None) -> dict:
     """NUR-03·04·05. 부분 수정. 영향받는 근무표 위반을 함께 돌려준다"""
     m = members.require_head(db, user_id)
+    if changes.get("duty_role") == DutyRole.NIGHT_ONLY:
+        raise unprocessable("INVALID_STAFF_ROLE", "야간전담은 종료된 직무 유형입니다")
     n = _get(db, m, nurse_id)
     if n.status == NurseStatus.RETIRED:
         raise conflict("INVALID_RESOURCE_STATE", "퇴사자는 수정할 수 없습니다")
@@ -158,7 +162,7 @@ def _purge(db: Session, m: Member, user_id: uuid.UUID, n: Nurse) -> None:
 def view(n: Nurse, full: bool) -> dict:
     """관리자 간호사 응답. 입사일 원본은 유지하되 연도만 공개한다."""
     v = {"id": n.id, "name": n.name, "role": n.role, "staffType": n.staff_type, "gender": n.gender,
-         "dutyRole": DutyRole.GENERAL if n.duty_role == DutyRole.PRECEPTOR else n.duty_role,
+         "dutyRole": n.duty_role.rotation_role,
          "affiliationStart": iso(n.affiliation_start), "affiliationEnd": iso(n.affiliation_end),
          "status": None, "joinedYear": None, "isPreceptor": n.is_preceptor or n.duty_role == DutyRole.PRECEPTOR, "careerMonths": None, "skillLevel": None, "preceptorOf": None,
          "hasAccount": None, "inviteExpiresAt": None, "version": n.version}
@@ -177,6 +181,8 @@ def _apply(db: Session, m: Member, n: Nurse, f: dict) -> None:
         raise bad_request("VALIDATION_ERROR", "소속 종료일이 시작일보다 빠릅니다", "affiliationEnd")
     if f["duty_role"] == DutyRole.PRECEPTOR:
         f = {**f, "duty_role": DutyRole.GENERAL, "is_preceptor": True}
+    elif f["duty_role"] == DutyRole.NIGHT_ONLY:
+        f = {**f, "duty_role": DutyRole.GENERAL}
     if f["staff_type"] == StaffType.NURSING_ASSISTANT and (
             f["duty_role"] != DutyRole.GENERAL or f["is_preceptor"] or f["preceptor_of"]):
         raise unprocessable("INVALID_STAFF_ROLE", "간호조무사는 일반 직무역할로 등록해 주세요")
@@ -277,7 +283,7 @@ def charges(db: Session, user_id: uuid.UUID) -> list[dict]:
 def set_charge(db: Session, user_id: uuid.UUID, nurse_id: uuid.UUID, is_charge: bool, version: int) -> dict:
     m = members.require_head(db, user_id)
     n = _get(db, m, nurse_id)
-    duty_role = DutyRole.CHARGE if is_charge else (DutyRole.GENERAL if n.duty_role == DutyRole.CHARGE else n.duty_role)
+    duty_role = DutyRole.CHARGE if is_charge else (DutyRole.GENERAL if n.duty_role == DutyRole.CHARGE else n.duty_role.rotation_role)
     return patch(db, user_id, nurse_id, {"duty_role": duty_role}, version)
 
 

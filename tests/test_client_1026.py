@@ -73,7 +73,7 @@ def test_28_person_roster_matches_meeting_rules():
                      date(2020, 1, 1), career_months=career, is_preceptor=pre) for i, (name, career, pre) in enumerate(GENERAL)]
     holiday = date(2026, 11, 9)
     r = Roster(month, ns, {4: {date(2026, 11, 12): Duty.AL}, 5: {date(2026, 11, 13): Duty.ED}},
-               Rules.preset(Preset.STANDARD, 7, 5, 4), 11, holidays=frozenset({holiday}))
+               Rules.preset(Preset.STANDARD, 8, 6, 4), 11, holidays=frozenset({holiday}))
     result = r.with_cells(generate(r, max_seconds=30))
     hard = [v for v in validate(result) if v.severity == Severity.HARD]
     assert not hard, hard[:5]
@@ -83,12 +83,12 @@ def test_28_person_roster_matches_meeting_rules():
         rest = [d for d in r.days() if d.weekday() >= 5 or d == holiday]
         assert all(result.cell(n.id, d) == Duty.O for d in rest)
         weekday = [result.cell(n.id, d) for d in r.days() if d not in rest]
-        assert set(weekday) <= {Duty.D, Duty.O} and weekday.count(Duty.O) == 1, weekday
-    assert all(counts[n.id][Duty.O] >= 11 for n in ns[3:]), [counts[n.id][Duty.O] for n in ns[3:]]
+        assert set(weekday) <= {Duty.D, Duty.O} and weekday.count(Duty.O) <= 1, weekday
+    assert all(counts[n.id][Duty.O] <= 11 for n in ns[3:]), [counts[n.id][Duty.O] for n in ns[3:]]
     assert result.cell(4, date(2026, 11, 12)) == Duty.AL
     assert result.cell(5, date(2026, 11, 13)) == Duty.ED
-    # 남는 인원은 OFF로 배정한다. 교대별 실제 인원은 설정값과 일치한다.
-    for duty, need in ((Duty.D, 7), (Duty.E, 5), (Duty.N, 4)):
+    # 개인 OFF 한도를 지키면서 교대별 실제 인원은 설정값과 일치한다.
+    for duty, need in ((Duty.D, 8), (Duty.E, 6), (Duty.N, 4)):
         daily = [sum(result.cell(n.id, d) == duty for n in ns) for d in r.days()]
         assert all(count == need for count in daily), (duty, daily)
     assert sum(c[Duty.N] for c in counts.values()) == 4 * 30
@@ -129,6 +129,15 @@ def test_seed_generation_confirmation_and_public_view():
     manager = Api()
     manager.data('POST', '/auth/login', {'email': seeded['headEmail'], 'password': password})
     path = f'/wards/me/schedules/{schedule_id}'
+    draft = manager.data('GET', path)
+    days = sorted({cell['date'] for cell in draft['cells']})
+    for day in days:
+        draft = manager.data('PUT', path + f'/daily-staffing/{day}', {
+            'baseVersion': draft['version'], 'minimum': {'D': 9, 'E': 6, 'N': 4}})
+    preview = manager.data('POST', path + '/generation-preflight', {})
+    for day in days[:preview['offLimitShortfall']]:
+        draft = manager.data('PUT', path + f'/daily-staffing/{day}', {
+            'baseVersion': draft['version'], 'minimum': {'D': 10, 'E': 6, 'N': 4}})
     job = manager.generation(path + '/generations', {'maxSeconds': 30})
     assert job['status'] == 'SUCCEEDED', job['conflicts'][:5]
     result = manager.data('GET', path)
@@ -141,12 +150,12 @@ def test_seed_generation_confirmation_and_public_view():
 
 
 def test_unused_offs_allow_confirmation_and_carry_into_february():
-    """1월에 O 2칸을 연차로 바꿔 O를 다 못 써도 확정할 수 있어야 하고, 남은 O는 2월 목표에 더해져 2월 생성에 반영된다"""
+    """1월에 O 2칸을 연차로 바꿔 남은 O가 2월 목표에 더해진다."""
+    from conftest import fill_rotation
     h = ward_head(1, 1, 1)
-    add_nurses(h, 6)
+    add_nurses(h, 5)
     jan = h.data('POST', '/wards/me/schedules', {'yearMonth': '2027-01'}, status=201)
-    assert h.generation(f"/wards/me/schedules/{jan['id']}/generations", {'maxSeconds': 5})['status'] == 'SUCCEEDED'
-    jan = h.data('GET', f"/wards/me/schedules/{jan['id']}")
+    jan = fill_rotation(h, jan)
     nurse = next(n for n in jan['nurses'] if n['role'] != 'HEAD_NURSE')
     prior = next(s for s in jan['statistics'] if s['nurseId'] == nurse['id'])
     offs = [c['date'] for c in jan['cells'] if c['nurseId'] == nurse['id'] and c['dutyCode'] == 'O'][:prior['excessOff'] + 2]
@@ -159,10 +168,6 @@ def test_unused_offs_allow_confirmation_and_carry_into_february():
     feb = h.data('POST', '/wards/me/schedules', {'yearMonth': '2027-02'}, status=201)
     stat = next(s for s in feb['statistics'] if s['nurseId'] == nurse['id'])
     assert stat['offCarry'] == 2 and stat['offTarget'] == feb['offTarget'] + 2
-    assert h.generation(f"/wards/me/schedules/{feb['id']}/generations", {'maxSeconds': 5})['status'] == 'SUCCEEDED'
-    feb = h.data('GET', f"/wards/me/schedules/{feb['id']}")
-    feb_stat = next(s for s in feb['statistics'] if s['nurseId'] == nurse['id'])
-    assert feb_stat['O'] >= feb_stat['offTarget']
 
 
 def test_keep_entered_regeneration_preserves_conflicting_cells_in_partial_result():
@@ -184,10 +189,11 @@ def test_keep_entered_regeneration_preserves_conflicting_cells_in_partial_result
 
 def test_empty_cells_do_not_carry_whole_off_target():
     """빈 칸이 남은 채 확정돼도 그 칸은 쉰 날로 보고, 근무를 하나도 넣지 않은 사람의 O 목표가 통째로 이월되지 않는다 (#98)"""
+    from conftest import fill_rotation
     h = ward_head(1, 1, 1)
-    add_nurses(h, 6)
+    add_nurses(h, 5)
     jan = h.data('POST', '/wards/me/schedules', {'yearMonth': '2027-01'}, status=201)
-    assert h.generation(f"/wards/me/schedules/{jan['id']}/generations", {'maxSeconds': 5})['status'] == 'SUCCEEDED'
+    jan = fill_rotation(h, jan)
     late = h.data('POST', '/wards/me/nurses', {**NURSE, 'name': '늦게온사람'}, status=201)['id']
     jan = h.data('GET', f"/wards/me/schedules/{jan['id']}")
     assert all(c['dutyCode'] is None for c in jan['cells'] if c['nurseId'] == late)

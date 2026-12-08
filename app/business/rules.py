@@ -28,7 +28,7 @@ def seed(db: Session, ward_id: uuid.UUID, preset: Preset, staff: dict) -> None:
 
 def rows(db: Session, ward_id: uuid.UUID) -> dict[str, WardRule]:
     """규칙이 추가되기 전에 만든 병동에는 새 규칙 행이 없다. 읽을 때 기본값으로 채운다 (마이그레이션 불필요)"""
-    rs = {r.code: r for r in db.scalars(select(WardRule).where(WardRule.ward_id == ward_id))}
+    rs = {r.code: r for r in db.scalars(select(WardRule).where(WardRule.ward_id == ward_id)) if r.code in CATALOG}
     missing = [code for code in CATALOG if code not in rs]
     if missing and "COVERAGE" in rs:
         for code in missing:
@@ -60,13 +60,13 @@ def patch(db: Session, user_id: uuid.UUID, rule_id: uuid.UUID, changes: dict, re
           version: int | None) -> dict:
     m = members.require_head(db, user_id)
     r = db.get(WardRule, rule_id)
-    if r is None or r.ward_id != m.ward_id:
+    if r is None or r.ward_id != m.ward_id or r.code not in CATALOG:
         raise not_found("RULE_NOT_FOUND")
     if version is not None and version != r.version:
         raise conflict("VERSION_CONFLICT", "다른 사용자가 먼저 수정했습니다")
     d = CATALOG[r.code]
-    enabled = r.enabled if changes.get("enabled") is None else changes["enabled"]  # null은 생략과 같게
-    severity = changes.get("severity") or r.severity
+    enabled = (r.enabled or d.locked) if changes.get("enabled") is None else changes["enabled"]
+    severity = changes.get("severity") or (HARD if d.locked else r.severity)
     params = changes.get("parameters", r.parameters)
     if d.locked and (not enabled or severity != HARD):
         raise conflict("RULE_CONFLICT", f"'{d.name}' 규칙은 끄거나 완화할 수 없습니다")
@@ -112,8 +112,10 @@ def apply_preset(db: Session, user_id: uuid.UUID, preset_id: str) -> list[dict]:
 
 
 def view(r: WardRule) -> dict:
-    return {"id": r.id, "code": r.code, "name": CATALOG[r.code].name, "severity": r.severity, "enabled": r.enabled,
-            "parameters": parameters(r.code, r.parameters), "locked": CATALOG[r.code].locked, "version": r.version}
+    definition = CATALOG[r.code]
+    return {"id": r.id, "code": r.code, "name": definition.name, "severity": HARD if definition.locked else r.severity,
+            "enabled": r.enabled or definition.locked, "parameters": parameters(r.code, r.parameters),
+            "locked": definition.locked, "version": r.version}
 
 
 def check_staffing(staff: dict) -> None:

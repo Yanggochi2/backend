@@ -36,9 +36,6 @@ def _generation_inputs(r: Roster, fixed: list[tuple[uuid.UUID, date]]) -> Roster
 
 
 def _off_review(r: Roster) -> list[dict]:
-    counts = {day: validator.coverage(r, day) for day in r.days()}
-    if validator.coverage_matches(r, counts):
-        return []
     return validator.excess_off_groups(r)
 
 
@@ -63,8 +60,6 @@ def _daily_shortages(r: Roster) -> list[dict]:
             cell = r.cell(n.id, day)
             if n.weekday_only:
                 allowed = (Duty.D,) if day.weekday() < 5 and day not in r.holidays else ()
-            elif n.duty_role == DutyRole.NIGHT_ONLY:
-                allowed = () if n.status == NurseStatus.PREGNANT else (Duty.N,)
             else:
                 allowed = SHIFTS if n.status != NurseStatus.PREGNANT else (Duty.D, Duty.E)
             for duty in allowed:
@@ -91,15 +86,21 @@ def preflight(db: Session, user_id: uuid.UUID, schedule_id: uuid.UUID,
     m = members.require_head(db, user_id)
     s = schedules.find(db, m, schedule_id)
     r = _generation_inputs(schedules.roster(db, s), fixed)
+    return _preflight(r, s.version)
+
+
+def _preflight(r: Roster, version: int) -> dict:
     groups = _off_review(r)
-    recommendation = staffing.recommend(r)
+    recommendation = staffing.recommend(r, keep_fixed_offs=True)
     surplus = {"estimatedExcessOffs": recommendation["surplus"], "current": recommendation["current"],
-               "recommended": recommendation["surplusRecommended"]} if recommendation["surplus"] > 0 else None
+               "recommended": recommendation["surplusRecommended"],
+               "surplusAfterRecommendation": recommendation["surplusAfterRecommendation"],
+               "dailyStaffingRecommended": recommendation["dailyStaffingRecommended"]} if recommendation["surplus"] > 0 else None
     legacy = [{"nurseId": g["nurseId"], "name": g["name"], "date": day}
               for g in groups for day in g["dates"][-g["excessCount"]:]]
-    return {"baseVersion": s.version, "excessOffGroups": groups, "excessOffs": legacy, "dailyShortages": _daily_shortages(r),
+    return {"baseVersion": version, "excessOffGroups": groups, "excessOffs": legacy, "dailyShortages": _daily_shortages(r),
             "nightShortage": staffing.night_shortage(r), "fixedStaffingExcess": staffing.fixed_excess(r),
-            "staffingSurplus": surplus}
+            "staffingSurplus": surplus, "offLimitShortfall": staffing.unavoidable_excess_offs(r)}
 
 
 def start(db: Session, user_id: uuid.UUID, schedule_id: uuid.UUID, fixed: list[tuple[uuid.UUID, date]],
@@ -113,6 +114,7 @@ def start(db: Session, user_id: uuid.UUID, schedule_id: uuid.UUID, fixed: list[t
     if max_seconds is not None and not 1 <= max_seconds <= MAX_SECONDS:
         raise bad_request("VALIDATION_ERROR", f"maxSeconds는 1~{MAX_SECONDS}", "maxSeconds")
     r = _generation_inputs(schedules.roster(db, s), fixed)
+    original, original_version = r, s.version
     if excess := staffing.fixed_excess(r):
         first = excess[0]
         raise unprocessable(
@@ -127,16 +129,19 @@ def start(db: Session, user_id: uuid.UUID, schedule_id: uuid.UUID, fixed: list[t
         schedules.apply_changes(db, s, [(n, d, Duty.AL) for n, d in convert])
         audit.log(db, m.ward_id, user_id, "EXCESS_OFF_CONVERTED", "SCHEDULE", s.id, None, f"{len(convert)} cells")
         r = _generation_inputs(schedules.roster(db, s), fixed)
+    if _off_review(r) or staffing.unavoidable_excess_offs(r):
+        raise unprocessable("EXCESS_OFF_CONFIRMATION",
+                            "월 OFF 한도를 지킬 수 없습니다. 실제 연차 날짜나 병동 정원을 확인해 주세요.",
+                            _preflight(original, original_version))
     if not allow_shortage and r.rules.enabled("COVERAGE"):
         short, daily, night = staffing.shortage(r), _daily_shortages(r), staffing.night_shortage(r)
-        if short or daily or night:
+        # 목표 OFF보다 덜 쉬는 것은 이월 가능하다. 실제 날짜별 후보나 야간 정원이 모자랄 때만 확인을 받는다.
+        if daily or night:
             message = "현재 인원과 고정 근무로 최소 인원을 채울 수 없는 날이 있습니다"
-            if short and not daily:
-                message = f"간호사 약 {short['nursesNeeded']}명이 더 필요합니다"
-            elif night and not daily:
+            if night and not daily:
                 message = "현재 야간 배정 가능량이 한 달 최소 필요량보다 적습니다"
             raise unprocessable("STAFFING_SHORTAGE", message,
-                                {**(short or {}), "dailyShortages": daily, "nightShortage": night})
+                                {**((short or {}) if daily else {}), "dailyShortages": daily, "nightShortage": night})
     # PostgreSQL의 행 잠금과 함께 SQLite에서도 한 요청만 상태를 전환할 수 있게 한다.
     updated = db.execute(update(Schedule).where(Schedule.id == s.id, Schedule.status == ScheduleStatus.DRAFT,
                                                Schedule.version == s.version).values(status=ScheduleStatus.GENERATING))
@@ -255,8 +260,12 @@ def apply_partial(db: Session, user_id: uuid.UUID, job_id: uuid.UUID, base_versi
     cells: Cells = {}
     for n, d, x in job.partial_cells:
         cells.setdefault(uuid.UUID(n), {})[date.fromisoformat(d)] = Duty(x)
-    if staffing.fixed_excess(schedules.roster(db, s).with_cells(cells)):
+    r = schedules.roster(db, s).with_cells(cells)
+    if staffing.fixed_excess(r):
         raise conflict("VERSION_CONFLICT", "생성 결과가 현재 정원을 초과합니다. 최신 정원으로 다시 생성해 주세요.")
+    if excess := validator.excess_off_groups(r):
+        raise unprocessable("EXCESS_OFF_CONFIRMATION", "월 OFF 한도를 넘은 결과는 반영할 수 없습니다.",
+                            {"excessOffGroups": excess})
     schedules.replace_cells(db, s, cells)
     job.partial_cells = None  # 한 번만 반영
     audit.log(db, m.ward_id, user_id, "GENERATION_PARTIAL_APPLIED", "SCHEDULE", s.id, None, f"job:{job.id}")

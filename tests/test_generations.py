@@ -2,21 +2,22 @@
 import uuid
 from calendar import monthrange
 from concurrent.futures import ThreadPoolExecutor
-from datetime import timedelta
+from datetime import date, timedelta
 from threading import Event
 
 from conftest import Api, NEXT, YM, add_nurses, confirm_schedule, err, ward_head
 
 from app.business import generations
 from app.persistence.db import SessionLocal, now
-from app.persistence.models import GenerationJob
+from app.persistence.models import Assignment, GenerationJob
+from app.domain.model import Duty
 
 
 def test_generation_succeeds_and_applies():
-    h = ward_head(2, 2, 1)
-    add_nurses(h, 13)
+    h = ward_head(3, 2, 1)
+    add_nurses(h, 7)
     s = h.data("POST", "/wards/me/schedules", {"yearMonth": YM})
-    job = h.generation(f"/wards/me/schedules/{s['id']}/generations", {})
+    job = h.generation(f"/wards/me/schedules/{s['id']}/generations", {"maxSeconds": 12})
     assert job["status"] == "SUCCEEDED" and job["hardViolationCount"] == 0 and job["progress"] == 100
     assert h.data("GET", f"/wards/me/generations/{job['id']}")["id"] == job["id"]
     err(h("POST", f"/wards/me/generations/{job['id']}/stop", {}), 409, "JOB_ALREADY_FINISHED")
@@ -26,8 +27,8 @@ def test_generation_succeeds_and_applies():
 
 
 def test_fixed_cells_are_kept():
-    h = ward_head(2, 2, 1)
-    add_nurses(h, 13)
+    h = ward_head(3, 2, 1)
+    add_nurses(h, 7)
     s = h.data("POST", "/wards/me/schedules", {"yearMonth": YM})
     a, d = s["nurses"][0]["id"], s["cells"][0]["date"]
     h.data("PATCH", f"/wards/me/schedules/{s['id']}/cells",
@@ -40,37 +41,34 @@ def test_fixed_cells_are_kept():
     assert next(c for c in cells if c["nurseId"] == a and c["date"] == d)["dutyCode"] == "ED"
 
 
-def test_preflight_conversion_uses_only_selected_offs_and_rolls_back_on_shortage(monkeypatch):
+def _seed_legacy_offs(schedule_id, nurse, days):
+    with SessionLocal.begin() as db:
+        db.add_all(Assignment(schedule_id=uuid.UUID(schedule_id), nurse_id=uuid.UUID(nurse),
+                              date=date.fromisoformat(day), duty=Duty.O) for day in days)
+
+
+def test_preflight_conversion_requires_enough_confirmed_annual_leave(monkeypatch):
     h = ward_head(1, 0, 0)
     nurse = add_nurses(h, 1)[0]
-    s = h.data("POST", "/wards/me/schedules", {"yearMonth": YM})
-    path = f"/wards/me/schedules/{s['id']}"
-    refs = [{"nurseId": nurse, "date": cell["date"]} for cell in s["cells"] if cell["nurseId"] == nurse]
-    edited = h.data("PATCH", path + "/cells", {
-        "baseVersion": s["version"], "changes": [{**ref, "dutyCode": "O"} for ref in refs],
-    })
+    schedule = h.data("POST", "/wards/me/schedules", {"yearMonth": YM})
+    path = f"/wards/me/schedules/{schedule['id']}"
+    days = sorted(cell["date"] for cell in schedule["cells"] if cell["nurseId"] == nurse)
+    _seed_legacy_offs(schedule["id"], nurse, days)
+    refs = [{"nurseId": nurse, "date": day} for day in days]
     preview = h.data("POST", path + "/generation-preflight", {"fixedCells": refs})
-    plan = [{k: row[k] for k in ("nurseId", "date")} for row in preview["excessOffs"]]
-    target = next(row["offTarget"] for row in s["statistics"] if row["nurseId"] == nurse)
-    assert plan == refs[target:] and len(plan) > 1
-    assert preview["excessOffGroups"][0]["dates"] == [cell["date"] for cell in refs]
-    assert preview["dailyShortages"]
-    picked = refs[:1]
-    body = {"baseVersion": edited["version"], "fixedCells": refs, "convertToAnnualLeave": picked}
-    err(h("POST", path + "/generations", {**body, "convertToAnnualLeave": picked * 2}), 422, "OFF_CONVERSION_CHANGED")
+    target = next(row["offTarget"] for row in schedule["statistics"] if row["nurseId"] == nurse)
+    assert preview["excessOffGroups"][0]["excessCount"] == len(days) - target
+    body = {"baseVersion": schedule["version"], "fixedCells": refs, "allowShortage": True}
+    err(h("POST", path + "/generations", {**body, "convertToAnnualLeave": refs[:1]}), 422, "EXCESS_OFF_CONFIRMATION")
     err(h("POST", path + "/generations", {**body, "convertToAnnualLeave": refs}), 422, "OFF_CONVERSION_CHANGED")
-    err(h("POST", path + "/generations", body), 422, "STAFFING_SHORTAGE")
     unchanged = h.data("GET", path)
-    assert unchanged["version"] == edited["version"]
-    assert all(c["dutyCode"] == "O" for c in unchanged["cells"] if c["nurseId"] == nurse)
+    assert unchanged["version"] == schedule["version"]
+    assert all(cell["dutyCode"] == "O" for cell in unchanged["cells"] if cell["nurseId"] == nurse)
     monkeypatch.setattr(generations, "run", lambda _: None)
-    h.data("POST", path + "/generations", {**body, "allowShortage": True}, status=202)
+    h.data("POST", path + "/generations", {**body, "convertToAnnualLeave": refs[target:]}, status=202)
     saved = h.data("GET", path)
-    assert [c["date"] for c in saved["cells"] if c["nurseId"] == nurse and c["dutyCode"] == "AL"] == [
-        x["date"] for x in picked
-    ]
     stats = next(row for row in saved["statistics"] if row["nurseId"] == nurse)
-    assert (stats["O"], stats["remainingOff"], stats["excessOff"]) == (len(refs) - 1, 0, len(plan) - 1)
+    assert (stats["O"], stats["AL"], stats["excessOff"]) == (target, len(days) - target, 0)
 
 
 def test_daily_minimum_applies_only_to_selected_date_and_can_reset():
@@ -88,7 +86,7 @@ def test_daily_minimum_applies_only_to_selected_date_and_can_reset():
 
 
 def test_night_capacity_preflight_checks_monthly_limits_and_locked_leave(monkeypatch):
-    h = ward_head(1, 1, 2)
+    h = ward_head(3, 2, 2)
     eligible = add_nurses(h, 4)
     add_nurses(h, 4, prefix="야간제외", status="PREGNANT")
     s = h.data("POST", "/wards/me/schedules", {"yearMonth": YM})
@@ -135,27 +133,31 @@ def test_head_can_confirm_exact_staffing_warnings_without_changing_coverage_rule
     assert next(r for r in h.data("GET", "/wards/me/rules") if r["code"] == "COVERAGE")["severity"] == "HARD"
 
 
-def test_head_can_confirm_off_over_warning_too():
-    """한 사람이 오프를 몰아 쓰면 OFF 목표를 정확히 맞출 수 없다. OFF 과다는 인원 미달처럼 확인 후 확정한다 (12/7)"""
+def test_monthly_off_limit_blocks_edits_and_confirmation_until_annual_leave_review():
     h = ward_head(1, 0, 0)
     nurse = add_nurses(h, 1)[0]
-    s = h.data("POST", "/wards/me/schedules", {"yearMonth": YM})
-    path = f"/wards/me/schedules/{s['id']}"
-    days = sorted({c["date"] for c in s["cells"]})
-    s = h.data("PATCH", path + "/cells", {"baseVersion": s["version"],
-                                          "changes": [{"nurseId": nurse, "date": d, "dutyCode": "O"} for d in days]})
-    version = s["version"] if "version" in s else s["schedule"]["version"]
+    schedule = h.data("POST", "/wards/me/schedules", {"yearMonth": YM})
+    path = f"/wards/me/schedules/{schedule['id']}"
+    days = sorted(cell["date"] for cell in schedule["cells"] if cell["nurseId"] == nurse)
+    target = next(row["offTarget"] for row in schedule["statistics"] if row["nurseId"] == nurse)
+    changes = [{"nurseId": nurse, "date": day, "dutyCode": "O"} for day in days[:target + 1]]
+    details = err(h("PATCH", path + "/cells", {"baseVersion": schedule["version"], "changes": changes}),
+                  422, "EXCESS_OFF_CONFIRMATION")["details"]
+    assert details["excessOffGroups"][0]["excessCount"] == 1
+    err(h("PATCH", path + "/forced-offs", {"baseVersion": schedule["version"],
+          "cells": [{k: change[k] for k in ("nurseId", "date")} for change in changes]}),
+        422, "EXCESS_OFF_CONFIRMATION")
+    assert h.data("GET", path)["version"] == schedule["version"]
+    _seed_legacy_offs(schedule["id"], nurse, days[:target + 1])
     vs = h("GET", path + "/violations?size=100").json()["data"]
-    over = [v["id"] for v in vs if v["ruleCode"] == "OFF_TARGET" and v["severity"] == "HARD"]
-    staffing = [v["id"] for v in vs if v["ruleCode"] == "COVERAGE" and v["severity"] == "HARD"]
-    assert len(over) == 1 and staffing, vs
-    assert {v["ruleCode"] for v in vs if v["severity"] == "HARD"} == {"OFF_TARGET", "COVERAGE"}
-    body = {"baseVersion": version, "acknowledgedSoftViolationIds": [v["id"] for v in vs if v["severity"] == "SOFT"]}
-    err(h("POST", path + "/confirm", body), 409, "HARD_VIOLATIONS_EXIST")
-    # 인원 미달만 확인하고 OFF 과다를 빠뜨리면 다시 확인하게 한다
-    err(h("POST", path + "/confirm", {**body, "acknowledgedStaffingViolationIds": staffing}), 409, "WARNINGS_CHANGED")
-    confirmed = h.data("POST", path + "/confirm", {**body, "acknowledgedStaffingViolationIds": staffing + over})
-    assert confirmed["status"] == "CONFIRMED"
+    ack = [v["id"] for v in vs if v["severity"] == "HARD"]
+    err(h("POST", path + "/confirm", {"baseVersion": schedule["version"], "acknowledgedStaffingViolationIds": ack}),
+        422, "EXCESS_OFF_CONFIRMATION")
+    edited = h.data("PATCH", path + "/cells", {"baseVersion": schedule["version"],
+                     "changes": [{**changes[-1], "dutyCode": "AL"}]})
+    assert not edited["excessOffGroups"]
+    stat = next(row for row in h.data("GET", path)["statistics"] if row["nurseId"] == nurse)
+    assert (stat["O"], stat["AL"]) == (target, 1)
 
 
 def test_no_solution_partial_result_and_relaxation():
@@ -182,7 +184,7 @@ def test_no_solution_partial_result_and_relaxation():
     err(ward_head()("GET", f"/wards/me/generations/{job['id']}"), 404, "JOB_NOT_FOUND")
 
 
-def test_staffing_quota_assigns_surplus_to_off_and_can_confirm():
+def test_staffing_surplus_is_blocked_before_generation():
     h = ward_head(2, 2, 1)
     add_nurses(h, 13)
     s = h.data("POST", "/wards/me/schedules", {"yearMonth": YM})
@@ -195,32 +197,17 @@ def test_staffing_quota_assigns_surplus_to_off_and_can_confirm():
     assert preview["staffingSurplus"] == {
         "estimatedExcessOffs": recommendation["surplus"], "current": recommendation["current"],
         "recommended": recommendation["surplusRecommended"],
+        "surplusAfterRecommendation": recommendation["surplusAfterRecommendation"],
+        "dailyStaffingRecommended": recommendation["dailyStaffingRecommended"],
     }
     assert preview["staffingSurplus"]["estimatedExcessOffs"] > 0
-    job = h.generation(path + "/generations", {"maxSeconds": 15})
-    assert job["status"] == "SUCCEEDED"
-    s = h.data("GET", path)
-    for c in s["coverage"]:
-        quota = ({"D": 1, "E": 0, "N": 1} if c["date"] == special else {"D": 2, "E": 2, "N": 1})[c["dutyCode"]]
-        assert c["requiredCount"] == c["minimumCount"] == c["actualCount"] == quota
-    assert sum(c["dutyCode"] == "O" for c in s["cells"] if c["date"] == special) == 12
-    review = s["excessOffGroups"][0]
-    before = h.data("GET", path + "/staffing-recommendation")
-    assert before["surplusRecommended"]["N"] == before["current"]["N"]
-    assert before["surplusRecommended"]["D"] > before["current"]["D"]
-    assert before["surplusRecommended"]["E"] > before["current"]["E"]
-    added = sum(before["surplusRecommended"][duty] - before["current"][duty] for duty in "DE")
-    assert added * monthrange(NEXT.year, NEXT.month)[1] <= before["surplus"]
-    chosen = review["dates"][0]
-    h.data("PATCH", path + "/cells", {"baseVersion": s["version"], "changes": [
-        {"nurseId": review["nurseId"], "date": chosen, "dutyCode": "AL"},
-    ]})
-    updated = h.data("GET", path)
-    assert updated["coverage"] == s["coverage"]
-    assert sum(c["dutyCode"] == "AL" for c in updated["cells"]) == 1
-    assert all(chosen not in group["dates"] for group in updated["excessOffGroups"] if group["nurseId"] == review["nurseId"])
-    assert h.data("GET", path + "/staffing-recommendation")["surplus"] == before["surplus"] - 1
-    assert confirm_schedule(h, updated)["status"] == "CONFIRMED"
+    assert preview["offLimitShortfall"] > 0
+    version = preview["baseVersion"]
+    err(h("POST", path + "/generations", {"maxSeconds": 15, "allowShortage": True}), 422, "EXCESS_OFF_CONFIRMATION")
+    assert h.data("GET", path)["version"] == version
+    assert recommendation["surplusRecommended"]["N"] == recommendation["current"]["N"]
+    assert recommendation["surplusRecommended"]["D"] > recommendation["current"]["D"]
+    assert recommendation["surplusRecommended"]["E"] > recommendation["current"]["E"]
 
 
 def test_fixed_over_quota_blocks_generation_and_confirmation():

@@ -8,11 +8,11 @@
 from datetime import date
 from math import ceil
 
-from app.domain.model import NIGHT_ONLY_MAX_NIGHTS, Duty, DutyRole, NurseInfo, NurseStatus, Roster, StaffType
+from app.domain.model import Duty, NurseInfo, NurseStatus, Roster, StaffType
 from app.domain.validator import coverage, off_target
 
 
-def recommend(r: Roster) -> dict:
+def recommend(r: Roster, *, keep_fixed_offs: bool = False) -> dict:
     days = r.days()
     supply = night_cap = 0
     for n in r.nurses:
@@ -22,9 +22,7 @@ def recommend(r: Roster) -> dict:
         fixed = sum(r.cell(n.id, d) in (Duty.AL, Duty.ED) for d in mine)
         work = max(0, len(mine) - off_target(r, n) - fixed)
         supply += work
-        if n.duty_role == DutyRole.NIGHT_ONLY:
-            night_cap += min(work, NIGHT_ONLY_MAX_NIGHTS)
-        elif n.status != NurseStatus.PREGNANT:
+        if n.status != NurseStatus.PREGNANT:
             night_cap += min(work, r.rules.parameter("MAX_MONTHLY_NIGHTS", "max"))
     total = supply // len(days)
     night = min(total // 3, night_cap // len(days))
@@ -35,11 +33,11 @@ def recommend(r: Roster) -> dict:
     fixed_d = [n for n in r.nurses
                if n.staff_type == StaffType.NURSE and n.status != NurseStatus.ON_LEAVE and n.weekday_only]
     demand = 0
+    weekday_staffing = {}
     for d in days:
-        demand += sum(r.required(x, d) for x in (Duty.D, Duty.E, Duty.N))
-        if d.weekday() < 5 and d not in r.holidays:
-            on_d = sum(n.affiliated(d) and r.cell(n.id, d) in (None, Duty.D) for n in fixed_d)
-            demand -= min(r.required(Duty.D, d), on_d)
+        weekday_staffing[d] = sum(n.affiliated(d) and r.cell(n.id, d) in (None, Duty.D) for n in fixed_d
+                                  if d.weekday() < 5 and d not in r.holidays)
+        demand += sum(r.required(x, d) for x in (Duty.D, Duty.E, Duty.N)) - min(r.required(Duty.D, d), weekday_staffing[d])
     # 여성 수간호사·차지는 +1 OFF를 평일 하루에 쓰므로(11/30) 그만큼 평일 D를 덜 선다 → 교대 간호사 몫이 는다
     for n in fixed_d:
         mine = [d for d in days if n.affiliated(d)]
@@ -47,27 +45,65 @@ def recommend(r: Roster) -> dict:
         taken = sum(r.cell(n.id, d) == Duty.O for d in mine if d.weekday() < 5 and d not in r.holidays)
         demand += max(0, off_target(r, n) - rest - taken)
     surplus = supply - demand
+    recommended, remaining, daily = current, 0, []
+    if surplus > 0:
+        headroom = _day_headroom(r, keep_fixed_offs)
+        recommended = _surplus_recommendation(r, current, surplus, headroom)
+        remaining, daily = _remaining_surplus(r, recommended, surplus, weekday_staffing, headroom)
     return {"recommended": rec, "current": current, "supply": supply, "demand": demand, "nightCapacity": night_cap,
-            "surplus": surplus, "surplusRecommended": _surplus_recommendation(r, current, surplus, days)}
+            "surplus": surplus, "surplusRecommended": recommended, "surplusAfterRecommendation": remaining,
+            "dailyStaffingRecommended": daily}
 
 
-def _surplus_recommendation(r: Roster, current: dict, surplus: int, days: list[date]) -> dict:
-    """남는 근무일 범위에서 D/E 정원만 늘리는 제안. 날짜별 예외와 야간 정원은 유지한다."""
+def _remaining_surplus(r: Roster, recommended: dict, surplus: int,
+                       weekday_staffing: dict[date, int], headroom: dict[date, int]) -> tuple[int, list[dict]]:
+    """기본 정원 조정 후 남는 근무일과 추가 D를 검토할 날짜를 계산한다."""
+    affected = (Duty.D, Duty.E)
+    quotas = {d: {x: r.daily_staffing.get(d, {}).get(x, recommended[x]) for x in affected} for d in r.days()}
+    added = sum(quotas[d][Duty.E] - r.required(Duty.E, d)
+                + max(0, quotas[d][Duty.D] - weekday_staffing[d])
+                - max(0, r.required(Duty.D, d) - weekday_staffing[d]) for d in quotas)
+    remaining = max(0, surplus - added)
+    possible = []
+    for d, quota in quotas.items():
+        if Duty.D in r.daily_staffing.get(d, {}) or quota[Duty.D] < weekday_staffing[d]:
+            continue
+        room = headroom[d] - sum(quota[x] - r.required(x, d) for x in affected)
+        if room > 0:
+            possible.append((-room, d))
+    dates = sorted(d for _, d in sorted(possible)[:remaining])
+    return remaining, [{"date": d.isoformat(), "D": quotas[d][Duty.D] + 1} for d in dates]
+
+
+def _day_headroom(r: Roster, keep_fixed_offs: bool) -> dict[date, int]:
+    """하루에 D/E로 더 배정할 수 있는 인원의 상한."""
+    blocked = (Duty.AL, Duty.ED, Duty.O) if keep_fixed_offs else (Duty.AL, Duty.ED)
+    result = {}
+    for d in r.days():
+        present = [n for n in r.nurses if n.staff_type == StaffType.NURSE and n.affiliated(d)
+                   and n.status != NurseStatus.ON_LEAVE and r.cell(n.id, d) not in blocked
+                   and (not n.weekday_only or (d.weekday() < 5 and d not in r.holidays))]
+        day_evening = r.required(Duty.D, d) + r.required(Duty.E, d)
+        result[d] = len(present) - day_evening - r.required(Duty.N, d)
+    return result
+
+
+def _surplus_recommendation(r: Roster, current: dict, surplus: int, headroom: dict[date, int]) -> dict:
+    """D/E 비율에 맞춰 기본 정원을 늘리고 기존 날짜별 정원과 N은 유지한다."""
     recommended = dict(current)
-    adjustable = [duty for duty in ("D", "E") if current[duty] > 0
-                  and any(duty not in r.daily_staffing.get(day, {}) for day in days)]
-    budget = surplus // len(days)
-    if not adjustable or budget <= 0:
-        return recommended
-    total = sum(current[duty] for duty in adjustable)
-    distributed = 0
-    for duty in adjustable:
-        portion = budget * current[duty] // total
-        recommended[duty] += portion
-        distributed += portion
-    remainder = max(adjustable, key=lambda duty: budget * current[duty] % total)
-    recommended[remainder] += budget - distributed
-    return recommended
+    days_by_shift = {duty: [day for day in headroom if duty not in r.daily_staffing.get(day, {})]
+                     for duty in ("D", "E") if current[duty] > 0}
+    room = dict(headroom)
+    while True:
+        adjustable = [duty for duty, days in days_by_shift.items()
+                      if days and len(days) <= surplus and all(room[day] > 0 for day in days)]
+        if not adjustable:
+            return recommended
+        duty = min(adjustable, key=lambda x: (recommended[x] + 1) / current[x])
+        recommended[duty] += 1
+        surplus -= len(days_by_shift[duty])
+        for day in days_by_shift[duty]:
+            room[day] -= 1
 
 
 def shortage(r: Roster) -> dict | None:
@@ -80,6 +116,20 @@ def shortage(r: Roster) -> dict | None:
         return None
     short = -rec["surplus"]
     return {**rec, "shortDays": short, "nursesNeeded": ceil(short / max(1, len(r.days()) - r.off_target))}
+
+
+def unavoidable_excess_offs(r: Roster) -> int:
+    """정원을 다 채워도 월 O 한도를 지킬 수 없는 근무 슬롯 수의 하한."""
+    days = r.days()
+    minimum_work = 0
+    for nurse in r.nurses:
+        if nurse.staff_type != StaffType.NURSE or nurse.status == NurseStatus.ON_LEAVE:
+            continue
+        affiliated = [day for day in days if nurse.affiliated(day)]
+        other_leave = sum(r.cell(nurse.id, day) in (Duty.AL, Duty.ED) for day in affiliated)
+        minimum_work += max(0, len(affiliated) - off_target(r, nurse) - other_leave)
+    shifts = sum(r.required(duty, day) for day in days for duty in (Duty.D, Duty.E, Duty.N))
+    return max(0, minimum_work - shifts)
 
 
 def night_opportunities(r: Roster, nurse: NurseInfo, days: list[date]) -> int:
@@ -105,11 +155,9 @@ def night_shortage(r: Roster) -> dict | None:
         possible = night_opportunities(r, nurse, days)
         if not possible:
             continue
-        dedicated = nurse.duty_role == DutyRole.NIGHT_ONLY
-        limit = NIGHT_ONLY_MAX_NIGHTS if dedicated else ordinary_limit
         # 이미 고정된 N은 상한을 넘었어도 지킬 수밖에 있으므로 그 배정만큼은 포함한다.
         fixed = sum(nurse.affiliated(day) and r.cell(nurse.id, day) == Duty.N for day in days)
-        capacity += min(possible, max(limit, fixed)) if dedicated or capped else possible
+        capacity += min(possible, max(ordinary_limit, fixed)) if capped else possible
     if capacity < required:
         return {"requiredNights": required, "availableNights": capacity, "missingNights": required - capacity}
     return None

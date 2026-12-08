@@ -23,7 +23,6 @@ ROLE_ALIASES = {
     "일반": DutyRole.GENERAL, "GENERAL": DutyRole.GENERAL,
     "차지": DutyRole.CHARGE, "CHARGE": DutyRole.CHARGE,
     "신규": DutyRole.NEW, "NEW": DutyRole.NEW,
-    "나이트전담": DutyRole.NIGHT_ONLY, "NIGHT_ONLY": DutyRole.NIGHT_ONLY,
     "프리셉터": DutyRole.PRECEPTOR, "PRECEPTOR": DutyRole.PRECEPTOR,
 }
 STATUS_ALIASES = {
@@ -89,7 +88,7 @@ def template(db: Session, user_id: uuid.UUID) -> bytes:
     for column, width in zip("ABCDEFGHIJ", widths):
         ws.column_dimensions[column].width = width
     for column, values, allow_blank in (("C", '"NURSE,NURSING_ASSISTANT"', False),
-                                        ("D", '"GENERAL,CHARGE,NEW,NIGHT_ONLY"', True),
+                                        ("D", '"GENERAL,CHARGE,NEW"', True),
                                         ("E", '"Y,N"', True),
                                         ("H", '"ACTIVE,PREGNANT,ON_LEAVE"', False),
                                         ("J", '"여성,남성"', False)):
@@ -105,7 +104,7 @@ def template(db: Session, user_id: uuid.UUID) -> bytes:
         ("이름", "필수, 50자 이하", "홍길동"),
         ("입사연도", f"1900~{today_kst().year}", "2022"),
         ("직종", "NURSE/NURSING_ASSISTANT", "NURSE"),
-        ("직급", "간호사는 GENERAL/CHARGE/NEW/NIGHT_ONLY, 간호조무사는 비움", "GENERAL"),
+        ("직급", "간호사는 GENERAL/CHARGE/NEW, 간호조무사는 비움", "GENERAL"),
         ("프리셉터", "간호사는 Y 또는 N, 간호조무사는 비움", "N"),
         ("총 경력(년)", "필수, 0 이상의 정수", "3"),
         ("총 경력(개월)", "필수, 0~11 정수", "6"),

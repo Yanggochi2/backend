@@ -32,7 +32,7 @@ def test_softened_rule_no_longer_blocks_confirm():
     add_nurses(h, 4)
     s = h.data("POST", "/wards/me/schedules", {"yearMonth": YM})
     off = next(r for r in h.data("GET", "/wards/me/rules") if r["code"] == "OFF_TARGET")
-    h.data("PATCH", f"/wards/me/rules/{off['id']}", {"severity": "SOFT"})
+    err(h("PATCH", f"/wards/me/rules/{off['id']}", {"severity": "SOFT"}), 409, "RULE_CONFLICT")
     cov = next(r for r in h.data("GET", "/wards/me/rules") if r["code"] == "COVERAGE")
     r = h.data("PATCH", f"/wards/me/rules/{cov['id']}", {"severity": "SOFT"})
     assert r["violationSummary"][0]["hardCount"] == 0 and r["violationSummary"][0]["softCount"] > 0

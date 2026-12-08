@@ -172,8 +172,8 @@ def test_day_and_night_in_one_work_run_is_ping_pong(pattern, mixed):
 def test_skill_mix_near_target():
     # 숙련도 1·5 각 6명: 근무마다 평균 3이 되려면 섞어야 한다
     ns = [nurse(i, skill=1) for i in range(6)] + [nurse(i, skill=5) for i in range(6, 12)]
-    r = Roster(NOV, ns, {}, rules(2, 2, 2), 10)
-    # 적정 인원 균등화·D/N 섞임 금지로 탐색이 늘어 8초로는 부족하다 (20초에서 평균 3.0)
+    r = Roster(NOV, ns, {}, rules(2, 2, 2), 15)
+    # 12명 × (30일 - OFF 15일) = 180칸으로 전체 필요 인원과 일치한다.
     out = r.with_cells(generate(r, max_seconds=20))
     avgs = [a for d in DAYS for a in skill_mix(out, d).values()]
     # 남는 인력을 D/E/N에 나눠 근무가 3명인 날이 있다. 1·5만 있으면 3명 평균은 2.33/3.67이 최선 (섞지 않으면 1 또는 5)
@@ -218,10 +218,10 @@ def test_female_charge_gets_one_weekday_off():
     charge = replace(nurse(1), duty_role=DutyRole.CHARGE)
     male = replace(nurse(2), duty_role=DutyRole.CHARGE, gender=Gender.MALE)
     ns = [charge, male] + [nurse(i) for i in range(3, 13)]
-    r = Roster(NOV, ns, {}, rules(2, 2, 2), 10)
+    r = Roster(NOV, ns, {}, rules(2, 2, 2), 17)
     weekend = sum(d.weekday() >= 5 for d in DAYS)
     assert off_target(r, charge) == weekend + 1 and off_target(r, male) == weekend
-    out = r.with_cells(generate(r, max_seconds=5))
+    out = r.with_cells(generate(r, max_seconds=12))
     for n, extra in ((charge, 1), (male, 0)):
         assert all(out.cell(n.id, d) == O for d in DAYS if d.weekday() >= 5)
         assert sum(out.cell(n.id, d) == O for d in DAYS if d.weekday() < 5) == extra

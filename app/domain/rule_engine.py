@@ -5,6 +5,8 @@ from app.domain.model import Duty, DutyRole, NurseInfo, NurseStatus, Roster, Sta
 
 
 REVERSE = ((Duty.E, Duty.D), (Duty.N, Duty.D), (Duty.N, Duty.E))
+SHIFT_STREAK_LIMITS = {"MAX_CONSECUTIVE_DAYS": Duty.D, "MAX_CONSECUTIVE_EVENINGS": Duty.E,
+                       "MAX_CONSECUTIVE_NIGHTS": Duty.N}
 
 
 def assignment_violations(r: Roster, n: NurseInfo, d: date, *, for_generation: bool = False) -> list[Violation]:
@@ -26,18 +28,20 @@ def assignment_violations(r: Roster, n: NurseInfo, d: date, *, for_generation: b
         add("CHARGE_DAY_ONLY", "차지 허용 근무 위반")
     if n.status == NurseStatus.PREGNANT and x == Duty.N:
         add("PREGNANT_NIGHT", "임신 상태 N 배정 불가")
-    for code, predicate in (("MAX_CONSECUTIVE_NIGHTS", lambda v: v == Duty.N),
-                            ("MAX_CONSECUTIVE_WORK", lambda v: v is not None and v.is_work)):
-        if not predicate(x):
+    for code, duty in (*SHIFT_STREAK_LIMITS.items(), ("MAX_CONSECUTIVE_WORK", None)):
+        if x is None or not x.is_work or (duty is not None and x != duty):
+            continue
+        if duty == Duty.D and n.weekday_only:
             continue
         count, previous = 1, d - timedelta(days=1)
         # 최대 파라미터는 31. 위반 판정에 필요한 직전 31일까지 확인한다.
-        while count <= 31 and predicate(r.cell(n.id, previous)):
+        while count <= 31 and (prior := r.cell(n.id, previous)) is not None and prior.is_work and (duty is None or prior == duty):
             count += 1
             previous -= timedelta(days=1)
         limit = rules.parameter(code, "max")
         if count > limit:
-            add(code, f"연속 근무 {count}일 (최대 {limit})")
+            label = {Duty.D: "데이", Duty.E: "이브닝", Duty.N: "야간"}.get(duty, "근무")
+            add(code, f"연속 {label} {count}일 (최대 {limit})")
     one = timedelta(days=1)
     k = rules.parameter("NIGHT_REST", "nights")
     p = [r.cell(n.id, d - i * one) for i in range(1, max(k, 3) + 2)]  # p[0] = 전날
@@ -55,7 +59,7 @@ def assignment_violations(r: Roster, n: NurseInfo, d: date, *, for_generation: b
         if after_block or after_one_rest:
             add("NIGHT_RECOVERY", "야간을 이틀 이상 연속한 뒤 휴무 이틀이 필요합니다")
     # 나이트 사이 휴무가 하루뿐 (12/1 시연: N N N O N N N). 이틀 이상 쉬고 다시 나이트
-    if x == Duty.N and p1 is not None and not p1.is_work and p2 == Duty.N:
+    if x == Duty.N and rest_or_blank and p2 == Duty.N:
         add("NIGHT_GAP", "나이트 사이 휴무가 하루뿐 (이틀 이상 쉬고 다시 나이트)")
     # 퐁당퐁당: 매일 다른 근무(D E N) 또는 근무·휴무 4일 교대(W O W O)
     if x is not None and p1 is not None and p2 is not None:
@@ -71,8 +75,6 @@ def assignment_violations(r: Roster, n: NurseInfo, d: date, *, for_generation: b
             previous -= one
         if Duty.D in run:
             add("PING_PONG", f"연속 근무 안에 D와 N이 섞임 ({''.join(reversed(run))}{x})")
-    if n.duty_role == DutyRole.NIGHT_ONLY and x in (Duty.D, Duty.E):
-        add("NIGHT_ONLY_SHIFT", "나이트 전담은 N만 배정 가능")
     if n.duty_role == DutyRole.NEW and x == Duty.N:
         support = sum(other.staff_type == StaffType.NURSE and other.duty_role != DutyRole.NEW
                       and other.affiliated(d) and r.cell(other.id, d) == Duty.N
@@ -90,7 +92,7 @@ def can_assign(r: Roster, n: NurseInfo, duty: Duty, d: date) -> bool:
 
     def protects(code):
         # 기존 수동·고정 배정에는 회복 권고를 보여 주고, 새 자동 배정은 실제로 피한다.
-        return code == "NIGHT_RECOVERY" or r.rules.enforced(code)
+        return code in {"NIGHT_RECOVERY", "MAX_CONSECUTIVE_DAYS", "MAX_CONSECUTIVE_EVENINGS", "NIGHT_GAP"} or r.rules.enforced(code)
 
     existing = {(v.rule_id, v.date) for day in days for v in assignment_violations(r, n, day, for_generation=True)
                 if protects(v.rule_id)}
