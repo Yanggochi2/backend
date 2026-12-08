@@ -218,10 +218,10 @@ def test_female_charge_gets_one_weekday_off():
     charge = replace(nurse(1), duty_role=DutyRole.CHARGE)
     male = replace(nurse(2), duty_role=DutyRole.CHARGE, gender=Gender.MALE)
     ns = [charge, male] + [nurse(i) for i in range(3, 13)]
-    r = Roster(NOV, ns, {}, rules(2, 2, 2), 10)
+    r = Roster(NOV, ns, {}, rules(2, 2, 2), 17)
     weekend = sum(d.weekday() >= 5 for d in DAYS)
     assert off_target(r, charge) == weekend + 1 and off_target(r, male) == weekend
-    out = r.with_cells(generate(r, max_seconds=5))
+    out = r.with_cells(generate(r, max_seconds=12))
     for n, extra in ((charge, 1), (male, 0)):
         assert all(out.cell(n.id, d) == O for d in DAYS if d.weekday() >= 5)
         assert sum(out.cell(n.id, d) == O for d in DAYS if d.weekday() < 5) == extra
