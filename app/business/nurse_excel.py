@@ -19,6 +19,8 @@ MAX_ROWS = 500
 HEADERS = ("이름", "입사연도", "직종", "직급", "프리셉터", "총 경력(년)", "총 경력(개월)",
            "상태", "소속 시작일", "성별")
 REQUIRED_HEADERS = HEADERS
+# 명단 내보내기에만 붙는 열. 내보낸 파일을 고쳐 다시 올려도 되게, 등록할 때는 읽지 않고 넘긴다.
+EXPORT_ONLY_HEADERS = ("권한", "소속 종료일")
 ROLE_ALIASES = {
     "일반": DutyRole.GENERAL, "GENERAL": DutyRole.GENERAL,
     "차지": DutyRole.CHARGE, "CHARGE": DutyRole.CHARGE,
@@ -54,7 +56,7 @@ def export_roster(db: Session, user_id: uuid.UUID, include_retired: bool) -> byt
     wb = Workbook()
     ws = wb.active
     ws.title = "간호사 명단"
-    ws.append((*HEADERS, "권한", "소속 종료일"))
+    ws.append((*HEADERS, *EXPORT_ONLY_HEADERS))
     for cell in ws[1]:
         cell.font = Font(bold=True)
     for nurse in db.scalars(query.order_by(Nurse.name, Nurse.id)):
@@ -183,7 +185,7 @@ def _columns(header_row) -> dict[str, int]:
     headers = [str(value).strip() if value is not None else "" for value in header_row]
     present = [header for header in headers if header]
     missing = sorted(set(REQUIRED_HEADERS) - set(present))
-    unexpected = sorted(set(present) - set(HEADERS))
+    unexpected = sorted(set(present) - set(HEADERS) - set(EXPORT_ONLY_HEADERS))
     duplicates = sorted({header for header in present if present.count(header) > 1})
     if missing or unexpected or duplicates:
         raise unprocessable("INVALID_NURSE_EXCEL", "간호사 등록 양식의 열을 확인해 주세요",
