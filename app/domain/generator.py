@@ -77,7 +77,7 @@ def _start(r: Roster, model: "_Model", prefer: Cells | None) -> Cells:
     """시작점: 달력과 O 목표를 반영한 힌트.
     prefer: 못 박지는 않지만 되도록 그대로 둘 칸. 바꾸면 칸마다 KEEP_WEIGHT 감점하고, 시작점도 그 값으로 둔다.
     prefer가 없으면 모델·시작점은 예전과 똑같다"""
-    start = _rotation_hint(r)
+    start = _rotation_hint(r, model.surplus_off)
     if prefer:
         for (nurse_id, d), vs in model.free.items():
             x = prefer.get(nurse_id, {}).get(d)
@@ -121,13 +121,13 @@ def _solve(model: "_Model", start: Cells, deadline: float, total: float) -> Cell
     return best
 
 
-def _rotation_hint(r: Roster) -> Cells:
-    """기존 셀·주5일제와 O 목표를 반영한 시작점. 최종 편성은 솔버가 결정한다."""
+def _rotation_hint(r: Roster, surplus_off: dict | None = None) -> Cells:
+    """기존 셀·주5일제와 O 목표(인력이 남는 달은 남는 OFF 몫 포함)를 반영한 시작점. 최종 편성은 솔버가 결정한다."""
     out: Cells = {}
     for k, n in enumerate(r.nurses):
         row = {}
         eligible = [d for d in r.days() if n.affiliated(d)]
-        target = off_target(r, n)
+        target = off_target(r, n) + (surplus_off or {}).get(n.id, (0, 0))[0]
         for i, d in enumerate(eligible):
             if r.cell(n.id, d) is not None:
                 row[d] = r.cell(n.id, d)
@@ -152,7 +152,9 @@ class _Model:
         self.r, self.rules, self.m = r, r.rules, cp_model.CpModel()
         self.soften_hard = soften_hard  # True면 하드 규칙을 제약 대신 HARD_PENALTY 감점으로 둔다 (해가 없을 때)
         self.days = r.days()
-        self.staffing_balance = staffing.recommend(r)["surplus"]
+        staffing_rec = staffing.recommend(r)
+        self.staffing_balance = staffing_rec["surplus"]
+        self.surplus_off = self._surplus_off_shares(staffing_rec)
         self.has_fixed_absence = any(duty in (Duty.O, Duty.AL) for row in r.cells.values() for duty in row.values())
         self.weekday_quota_tight = any(
             sum(n.staff_type == StaffType.NURSE and n.affiliated(d)
@@ -172,6 +174,24 @@ class _Model:
                     vs = {s: self.m.NewBoolVar(f"{n.id}_{d}_{s}") for s in SHIFTS}
                     self.m.AddExactlyOne(vs.values())
                     self.free[n.id, d] = vs
+
+    def _surplus_off_shares(self, rec: dict) -> dict:
+        """인력이 남는 달에 교대 간호사마다 목표보다 더 쉬게 될 OFF 몫 (내림, 올림).
+        정원을 넘겨 배정하지 않으므로 남는 근무일(surplus)만큼은 누군가 더 쉬어야 한다.
+        staffing.recommend의 공급(supply)과 같은 기준으로, 각자 근무 가능 일수에 비례해 나눈다."""
+        r, surplus, supply = self.r, rec["surplus"], rec["supply"]
+        if surplus <= 0 or supply <= 0:
+            return {}
+        shares = {}
+        for n in r.nurses:
+            if n.staff_type != StaffType.NURSE or n.status == NurseStatus.ON_LEAVE or n.weekday_only:
+                continue
+            mine = [d for d in self.days if n.affiliated(d)]
+            fixed = sum(r.cell(n.id, d) in (Duty.AL, Duty.ED) for d in mine)
+            work = max(0, len(mine) - off_target(r, n) - fixed)
+            low, remainder = divmod(work * surplus, supply)
+            shares[n.id] = (low, low + bool(remainder))
+        return shares
 
     # --- 칸 읽기 ---
     def const(self, n, d: date) -> Duty | None:
@@ -376,9 +396,12 @@ class _Model:
                     off_weight = SOFTENED_WEIGHT
                 elif w is None and fixed_off > limit:
                     off_weight = HARD_PENALTY
-                self.at_most(rest, limit, off_weight, len(days))
-                self.at_least(rest, target, OFF_EXACT_WEIGHT)
-                self.at_most(rest, target, OFF_EXACT_WEIGHT, len(days))
+                # 인력이 남는 달: 남는 OFF를 사람마다 근무 가능 일수에 비례한 몫까지만 허용해 한 사람에게 몰리지 않게 한다.
+                # (몫 없이 목표 초과분을 하루당 똑같이 감점하면 누가 받든 감점이 같아 OFF가 13~18일로 벌어졌다)
+                low_extra, high_extra = self.surplus_off.get(n.id, (0, 0))
+                self.at_most(rest, limit + high_extra, off_weight, len(days))
+                self.at_least(rest, target + low_extra, OFF_EXACT_WEIGHT)
+                self.at_most(rest, target + high_extra, OFF_EXACT_WEIGHT, len(days))
         w_nod, w_iso, w_blk = self.weight("NIGHT_OFF_DAY"), self.weight("ISOLATED_SHIFT"), self.weight("SHIFT_BLOCK")
         for d in days:
             if self.known(n, d - one) and self.known(n, d - 2 * one):
