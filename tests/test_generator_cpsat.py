@@ -126,8 +126,17 @@ def test_continues_last_month_nights():
     ns = [nurse(i) for i in range(1, 13)]
     # 지난달 말 N N N → 연속 야간 3일을 채웠으므로 1일은 OFF (야간 후 휴식)
     before = {1: {NOV - timedelta(days=k): Duty.N for k in (1, 2, 3)}}
-    out, vs = run(Roster(NOV, ns, {}, rules(2, 2, 2), 8, before=before))
+    out, vs = run(Roster(NOV, ns, {}, rules(2, 2, 2), 8, before=before), seconds=3)
     assert hard(vs) == [] and out.cell(1, DAYS[0]) == Duty.O
+
+
+def test_surplus_off_is_spread_evenly():
+    """12명·하루 6명이면 근무 180칸을 15일씩 나눠 OFF도 모두 15일. 남는 OFF가 한 사람에게 몰리지 않는다"""
+    ns = [nurse(i) for i in range(1, 13)]
+    out, vs = run(Roster(NOV, ns, {}, rules(2, 2, 2), 8), seconds=5)
+    assert hard(vs) == []
+    offs = [seq(out, n.id).count(Duty.O) for n in ns]
+    assert max(offs) - min(offs) <= 1, offs
 
 
 def test_on_leave_nurse_is_off_and_shortage_still_returns_cells():
