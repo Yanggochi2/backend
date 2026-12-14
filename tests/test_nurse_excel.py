@@ -28,6 +28,23 @@ def test_export_roster_scopes_to_head_ward_and_keeps_names_as_text():
     assert data == {"=2+300": "s", "수간호사": "s"}
 
 
+def test_exported_roster_can_be_uploaded_to_another_ward():
+    """명단 내보내기의 권한·소속 종료일 열은 등록할 때 읽지 않고 넘긴다."""
+    source = ward_head()
+    add_nurses(source, 2, prefix="내보낸")
+    exported = source("GET", "/wards/me/nurses/export.xlsx").content
+    workbook = load_workbook(io.BytesIO(exported))
+    sheet = workbook.active
+    assert [cell.value for cell in sheet[1]][-2:] == ["권한", "소속 종료일"]
+    for row in range(sheet.max_row, 1, -1):  # 수간호사 본인 행은 빼고 올린다
+        if not str(sheet.cell(row, 1).value).startswith("내보낸"):
+            sheet.delete_rows(row)
+
+    result = ward_head().data("POST", "/wards/me/nurses/import.xlsx",
+                              files={"file": ("roster.xlsx", _bytes(workbook))}, status=201)
+    assert result["createdCount"] == 2
+
+
 def _put(sheet, row: int, values) -> None:
     """양식에 미리 서식이 잡힌 2~501행에 사용자가 입력하듯 값을 쓴다. 성별을 빼면 여성"""
     values = list(values) + ["여성"] * (len(values) == 9)
